@@ -23,8 +23,31 @@ IDENTITY_FIELDS = ("defaultIdentifier", "indexedModelIdentifier", "originalIndex
 SKIP_DIRS = {"windows", "$recycle.bin", "system volume information", "programdata", "cache", "logs", "locales", "crashpad", "gpu_cache", "code cache", "bundled-skills"}
 
 
-def run(command, timeout=30):
-    return subprocess.run(command, text=True, capture_output=True, timeout=timeout, check=False)
+def run(command, timeout=30, env=None):
+    return subprocess.run(command, text=True, capture_output=True, timeout=timeout, check=False, env=env)
+
+
+def lms_environment(root):
+    """Point lms at Bionic's published local API info, not a possibly different LM Studio home.
+
+    lms discovers its home using ~/.lmstudio-home-pointer. Bionic may publish its
+    server metadata under ~/.lmstudio/apps/bionic/.internal while lms resolves its
+    home to ~/.cache/lm-studio (or vice versa). Without this override, a running
+    Bionic UI can be invisible to the CLI and it emits the misleading
+    'No running LM Studio or Bionic app' message.
+    """
+    env = os.environ.copy()
+    candidates = (
+        root / "apps/bionic/.internal/http-server.json",
+        root / ".internal/http-server.json",
+    )
+    info_file = next((path.resolve() for path in candidates if path.is_file()), None)
+    if info_file:
+        env["LMS_API_SERVER_INFO_PATH"] = str(info_file)
+    else:
+        # An inherited stale override disables lms's normal discovery/fallback.
+        env.pop("LMS_API_SERVER_INFO_PATH", None)
+    return env, str(info_file) if info_file else None
 
 
 def windows_install_roots():
@@ -67,11 +90,7 @@ $p += Get-ItemProperty $k | Where-Object { $_.DisplayName -match 'Bionic|LM Stud
 
 
 def lms_paths(home):
-    """Prefer BIONIC_LMS_PATH; also discover lms.exe inside the real installed app.
-
-    The previous implementation only found the standalone ~/.lmstudio/bin/lms.exe.
-    That executable can run but fail to pair with a separate Bionic installation.
-    """
+    """Discover CLI candidates; actual app/API pairing is done via Bionic server-info override."""
     explicit = os.environ.get("BIONIC_LMS_PATH")
     choices, seen = [], set()
 
@@ -93,14 +112,10 @@ def lms_paths(home):
             raise RuntimeError(f"BIONIC_LMS_PATH is not a file: {path}")
         add(path)
 
-    # Current Bionic/LM Studio installation binaries first, then generic CLI candidates.
-    install_roots = windows_install_roots()
-    for root in install_roots:
+    for root in windows_install_roots():
         for direct in (root / "lms.exe", root / "bin/lms.exe", root / "resources/lms.exe",
                        root / "resources/app/bin/lms.exe"):
             add(direct)
-        # Packaged Windows apps may place lms.exe under resources/app.asar.unpacked.
-        # Search only the identified app install, with depth and count limits.
         visited = 0
         for current, dirs, files in os.walk(root, onerror=lambda _error: None):
             base = Path(current)
@@ -164,13 +179,11 @@ def scan_cache(root):
     rows = data.get("models") if isinstance(data, dict) else None
     if not isinstance(rows, list):
         raise RuntimeError("Unrecognized Bionic model-index schema")
-
     models, skipped, seen_config = [], [], set()
     for row in rows:
         if not isinstance(row, dict) or "deviceIdentifier" not in row:
             skipped.append("unknown device scope")
             continue
-        # Classify scope first. Never inspect remote row identity or paths.
         if row["deviceIdentifier"] is not None:
             continue
         if row.get("domain") != "llm" or row.get("format") != "gguf":
@@ -191,9 +204,6 @@ def scan_cache(root):
             skipped.append(f"duplicate config target skipped: {model_path}")
             continue
         seen_config.add(config_key)
-
-        # `path` is intentionally excluded: some cache versions put a GGUF filepath there,
-        # but lms load expects a registered model key, not an arbitrary filesystem path.
         aliases = []
         for field in IDENTITY_FIELDS:
             value = row.get(field)
@@ -216,7 +226,6 @@ def model_roots(extra, root, models):
     for name in ("BIONIC_MODELS_DIR", "LMSTUDIO_MODELS_DIR"):
         if os.environ.get(name):
             candidates.append(Path(os.environ[name]).expanduser())
-    # Do not crawl app bundles. Custom model locations must be explicit or verified by cache.
     candidates.extend((Path.home() / ".lmstudio/models", root / "models"))
     candidates.extend(Path(model["diskPath"]) for model in models)
     roots, seen = [], set()
@@ -309,10 +318,10 @@ def integrated_only(names):
     return any(re.search(r"intel|arc|uhd|iris|radeon graphics|amd radeon", name, re.I) for name in names)
 
 
-def loaded_local(lms_candidates):
+def loaded_local(lms_candidates, env):
     errors = []
     for lms in lms_candidates:
-        result = run([lms, "ps", "--json"], 15)
+        result = run([lms, "ps", "--json"], 15, env=env)
         if result.returncode:
             errors.append(f"{lms}: {' '.join((result.stdout + result.stderr).split())[:160]}")
             continue
@@ -334,7 +343,7 @@ def loaded_local(lms_candidates):
     raise RuntimeError("Cannot verify lms ps inventory from candidate CLIs; refusing APPLY. " + " | ".join(errors))
 
 
-def estimate(lms_candidates, model, context, ratio):
+def estimate(lms_candidates, model, context, ratio, env):
     aliases = list(dict.fromkeys(value for value in model["estimatorPaths"] if valid_model_key(value)))
     aliases.sort(key=lambda value: 0 if value.casefold() == model["selectedVariant"].casefold() else 1)
     accepted = {value.casefold() for value in model["acceptedModelNames"] if valid_model_key(value)}
@@ -342,7 +351,7 @@ def estimate(lms_candidates, model, context, ratio):
     for lms in lms_candidates:
         for alias in aliases:
             result = run([lms, "load", "--estimate-only", "--local", alias, "-y",
-                          "--context-length", str(context), "--gpu", str(ratio)], 30)
+                          "--context-length", str(context), "--gpu", str(ratio)], 30, env=env)
             output = result.stdout + result.stderr
             if result.returncode:
                 detail = " ".join(output.split())[:220]
@@ -371,7 +380,7 @@ def estimate(lms_candidates, model, context, ratio):
                 return None, "invalid memory estimate"
             return (total, gpu), None
     if service_errors:
-        return None, "LOCAL_SERVICE_UNAVAILABLE: candidate CLI binaries could not connect to the running app. " + " | ".join(service_errors)
+        return None, "LOCAL_SERVICE_UNAVAILABLE: Bionic API discovery was forced to its published server-info path, but the CLI still could not connect. " + " | ".join(service_errors)
     return None, "no registered local model key matched the cache row: " + (errors[-1] if errors else "no safe aliases")
 
 
@@ -448,7 +457,9 @@ def main():
     root = Path(args.bionic_root or os.environ.get("BIONIC_LMSTUDIO_HOME") or home / ".lmstudio").expanduser()
     if not root.is_absolute() or not root.is_dir():
         raise RuntimeError("Bionic data root missing; set --bionic-root or BIONIC_LMSTUDIO_HOME")
+
     lms_candidates = lms_paths(home)
+    lms_env, server_info_path = lms_environment(root)
     models, skipped = scan_cache(root)
     discovered, discovery_skipped, roots = discover_gguf(args.scan_root, root, models)
     model_dirs = [Path(model["diskPath"]).resolve() for model in models]
@@ -461,7 +472,7 @@ def main():
     live_host = max(0.0, available - (3.0 if args.profile == "claw8" else 2.0))
     vram = None if integrated or gpu is None else gpu["budget"]
     if args.apply:
-        if loaded_local(lms_candidates):
+        if loaded_local(lms_candidates, lms_env):
             raise RuntimeError("Unload local models manually before APPLY; tuner does not unload models")
         if not integrated and vram is None:
             raise RuntimeError("Dedicated GPU VRAM is unverified; refusing APPLY")
@@ -472,6 +483,7 @@ def main():
               "liveSafeHostRamBudgetGiB": round(live_host, 2), "modelBudgetGiB": round(host_budget + (vram or 0), 2),
               "dedicatedVramBudgetGiB": round(vram, 2) if vram is not None else None, "integratedGpu": integrated,
               "fixedLocalDrives": fixed_volume_roots(), "modelSearchRoots": roots, "lmsCandidates": lms_candidates,
+              "bionicServerInfoPath": server_info_path,
               "localCachedModelCount": len(models), "discoveredGgufFiles": len(discovered),
               "discoveredButNotMatchedToBionicLocalCache": len(unmatched), "unmatchedGgufExamples": unmatched[:50],
               "skippedRows": skipped + discovery_skipped, "inventoryScope": "host-only; explicit deviceIdentifier=null cache rows",
@@ -496,7 +508,7 @@ def main():
                               (model["maxContextLength"], 32768, 16384, 8192, MIN_CONTEXT) if value >= MIN_CONTEXT}, reverse=True)
             fit = None
             for context in choices:
-                memory, error = estimate(lms_candidates, model, context, args.gpu_ratio)
+                memory, error = estimate(lms_candidates, model, context, args.gpu_ratio, lms_env)
                 if error:
                     raise RuntimeError(error)
                 total, gpu_est = memory
