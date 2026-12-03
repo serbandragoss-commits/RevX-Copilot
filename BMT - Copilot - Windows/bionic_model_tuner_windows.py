@@ -17,7 +17,10 @@ CONTEXT_KEY = "llm.load.contextLength"
 OFFLOAD_KEY = "llm.load.llama.acceleration.offloadRatio"
 AUTOFIT_KEY = "llm.load.llama.autoFit"
 RAM_RESERVE_GIB = 5.0
-SKIP_DIRS = {"windows", "$recycle.bin", "system volume information", "programdata", "cache", "logs", "locales", "crashpad", "gpu_cache", "code cache"}
+SKIP_DIRS = {"windows", "$recycle.bin", "system volume information", "programdata", "cache", "logs", "locales", "crashpad", "gpu_cache", "code cache", "bundled-skills"}
+IDENTITY_FIELDS = ("defaultIdentifier", "indexedModelIdentifier", "originalIndexedModelIdentifier",
+                   "cacheIndexedModelIdentifier", "cacheOriginalIndexedModelIdentifier",
+                   "cacheConcreteModelIndexedModelIdentifier")
 
 
 def run(command, timeout=30):
@@ -40,77 +43,80 @@ def is_fixed_directory(value):
         return False
 
 
-def installation_dirs():
-    """Find app locations from running process and Windows uninstall registry; no C: assumption."""
+def running_app_dirs():
+    """Return install roots only for Bionic/LM Studio processes actually running now."""
     if os.name != "nt":
         return []
-    ps = r"""
-$ErrorActionPreference='SilentlyContinue'
-$p=@()
-$p += Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(Bionic|LM Studio)(\.exe)?$' } | ForEach-Object { $_.ExecutablePath }
-$k=@('HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*')
-$p += Get-ItemProperty $k | Where-Object { $_.DisplayName -match 'Bionic|LM Studio' } | ForEach-Object { if ($_.InstallLocation) {$_.InstallLocation} elseif ($_.DisplayIcon) {$_.DisplayIcon -replace ',\d+$',''} }
-@($p | Where-Object {$_} | Select-Object -Unique) | ConvertTo-Json -Compress
-"""
+    script = ("$ErrorActionPreference='SilentlyContinue'; "
+              "$p=Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(Bionic|LM Studio)(\\.exe)?$' }; "
+              "@($p | ForEach-Object { $_.ExecutablePath } | Where-Object { $_ }) | ConvertTo-Json -Compress")
     try:
-        result = run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], 15)
+        result = run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], 15)
         if result.returncode:
             return []
         values = json.loads(result.stdout or "[]")
         if isinstance(values, str):
             values = [values]
-        found, seen = [], set()
+        roots, seen = [], set()
         for value in values:
-            if not isinstance(value, str):
-                continue
-            path = Path(value.strip('"')).expanduser()
-            if path.suffix.lower() == ".exe":
-                path = path.parent
-            if path.is_dir():
-                path = path.resolve()
-                if str(path).casefold() not in seen:
-                    seen.add(str(path).casefold())
-                    found.append(path)
-        return found
+            if isinstance(value, str) and value:
+                path = Path(value).resolve().parent
+                key = str(path).casefold()
+                if path.is_dir() and key not in seen:
+                    roots.append(path)
+                    seen.add(key)
+        return roots
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError, TypeError):
         return []
 
 
 def lms_path(home):
-    choices = []
+    """Never select an arbitrary PATH/registry lms. Prefer an explicit path or the running app's own install."""
     configured = os.environ.get("BIONIC_LMS_PATH")
     if configured:
-        choices.append(Path(configured).expanduser())
-    found = shutil.which("lms")
-    if found:
-        choices.append(Path(found))
-    choices.extend((home / ".lmstudio/bin/lms.exe", home / ".cache/lm-studio/bin/lms.exe"))
-    for install in installation_dirs():
-        choices.extend((install / "lms.exe", install / "bin/lms.exe", install / "resources/app/bin/lms.exe"))
-        # Bounded lookup catches package layouts where lms.exe is nested.
+        path = Path(configured).expanduser()
+        if path.is_file():
+            return str(path.resolve())
+        raise RuntimeError(f"BIONIC_LMS_PATH does not point to a file: {path}")
+
+    candidates, seen = [], set()
+    for app_root in running_app_dirs():
         visited = 0
-        for current, dirs, files in os.walk(install, onerror=lambda _e: None):
+        for current, dirs, files in os.walk(app_root, onerror=lambda _error: None):
             base = Path(current)
             try:
-                depth = len(base.relative_to(install).parts)
+                depth = len(base.relative_to(app_root).parts)
             except ValueError:
                 dirs[:] = []
                 continue
-            dirs[:] = [d for d in dirs if d.casefold() not in SKIP_DIRS]
+            dirs[:] = [name for name in dirs if name.casefold() not in SKIP_DIRS]
             if depth >= 5:
                 dirs[:] = []
             visited += 1
             if visited > 2500:
                 break
-            if "lms.exe" in {f.casefold() for f in files}:
-                choices.append(base / "lms.exe")
-    for path in choices:
-        try:
-            if path.is_file():
-                return str(path.resolve())
-        except OSError:
-            continue
-    return None
+            for name in files:
+                if name.casefold() == "lms.exe":
+                    path = (base / name).resolve()
+                    key = str(path).casefold()
+                    if key not in seen:
+                        candidates.append(path)
+                        seen.add(key)
+    if len(candidates) == 1:
+        return str(candidates[0])
+    if len(candidates) > 1:
+        raise RuntimeError("Multiple lms.exe files found under the running app installation; set BIONIC_LMS_PATH to the matching CLI")
+    raise RuntimeError("Could not find lms.exe inside a running Bionic/LM Studio installation. Open the intended local app or set BIONIC_LMS_PATH explicitly; PATH executables are not guessed.")
+
+
+def _model_key(value):
+    """Accept identity-like keys only; reject filesystem paths and GGUF filenames."""
+    if not isinstance(value, str) or not value.strip():
+        return False
+    value = value.strip()
+    path = Path(value)
+    return (not path.is_absolute() and ".." not in path.parts and ":" not in value
+            and not value.casefold().endswith(".gguf") and "\\" not in value)
 
 
 def scan_cache(root):
@@ -122,26 +128,28 @@ def scan_cache(root):
     rows = data.get("models") if isinstance(data, dict) else None
     if not isinstance(rows, list):
         raise RuntimeError("Unrecognized Bionic model-index schema")
+
     models, skipped, seen_config = [], [], set()
     for row in rows:
         if not isinstance(row, dict) or "deviceIdentifier" not in row:
             skipped.append("unknown device scope")
             continue
-        # Do not inspect remote row fields after device-scope classification.
+        # Do not inspect fields of non-local rows.
         if row["deviceIdentifier"] is not None:
             continue
         if row.get("domain") != "llm" or row.get("format") != "gguf":
             continue
-        directory, identifier, context = row.get("concreteModelDirAbsolutePath"), row.get("defaultIdentifier"), row.get("contextLength")
-        if not isinstance(directory, str) or not isinstance(identifier, str) or type(context) is not int or context < MIN_CONTEXT:
-            skipped.append("local GGUF row missing directory, identifier, or valid context")
+        directory = row.get("concreteModelDirAbsolutePath")
+        identifier = row.get("defaultIdentifier")
+        context = row.get("contextLength")
+        if not isinstance(directory, str) or not _model_key(identifier) or type(context) is not int or context < MIN_CONTEXT:
+            skipped.append("local GGUF row missing directory, valid identifier, or context")
             continue
         if not is_fixed_directory(directory):
             skipped.append("local GGUF directory missing or not on a fixed drive")
             continue
         model_path = identifier.split("@", 1)[0]
-        rel = Path(model_path)
-        if not model_path or rel.is_absolute() or ".." in rel.parts or ":" in model_path:
+        if not _model_key(model_path):
             skipped.append("unsafe local GGUF identifier")
             continue
         config_key = Path(model_path.replace("\\", "/")).as_posix().casefold()
@@ -149,12 +157,14 @@ def scan_cache(root):
             skipped.append(f"duplicate config target skipped: {model_path}")
             continue
         seen_config.add(config_key)
+
+        # Only identifier-bearing cache fields are estimator aliases. A row's
+        # generic `path` may be a GGUF filepath that lms load cannot resolve.
         aliases = []
-        for key in ("path", "indexedModelIdentifier", "originalIndexedModelIdentifier", "cacheIndexedModelIdentifier",
-                    "cacheOriginalIndexedModelIdentifier", "cacheConcreteModelIndexedModelIdentifier", "defaultIdentifier"):
-            value = row.get(key)
-            if isinstance(value, str) and value and ":" not in value:
-                for candidate in (value, value.split("@", 1)[0]):
+        for field in IDENTITY_FIELDS:
+            value = row.get(field)
+            if _model_key(value):
+                for candidate in (value.strip(), value.strip().split("@", 1)[0]):
                     if candidate and candidate not in aliases:
                         aliases.append(candidate)
         for candidate in (identifier, model_path):
@@ -162,125 +172,52 @@ def scan_cache(root):
                 aliases.append(candidate)
         models.append({"path": model_path, "variantKey": identifier, "maxContextLength": context,
                        "diskPath": str(Path(directory).resolve()), "selectedVariant": identifier,
-                       "estimatorPaths": aliases, "acceptedModelNames": list(dict.fromkeys(aliases + [identifier, model_path]))})
+                       "estimatorPaths": aliases,
+                       "acceptedModelNames": list(dict.fromkeys(aliases + [identifier, model_path]))})
     return models, skipped
 
 
-def _candidate_values(value, key=""):
-    """Extract only plausible model-directory settings from app JSON, never arbitrary strings."""
-    found = []
-    if isinstance(value, dict):
-        for child_key, child in value.items():
-            normalized = re.sub(r"[^a-z]", "", str(child_key).casefold())
-            looks_like_setting = "model" in normalized and any(token in normalized for token in ("dir", "path", "location", "storage", "root"))
-            if looks_like_setting:
-                if isinstance(child, str):
-                    found.append(child)
-                elif isinstance(child, list):
-                    found.extend(x for x in child if isinstance(x, str))
-            found.extend(_candidate_values(child, str(child_key)))
-    elif isinstance(value, list):
-        for child in value:
-            found.extend(_candidate_values(child, key))
-    return found
-
-
-def configured_model_roots(root, installs):
-    """Read explicit model-directory settings from small settings/config JSON files."""
-    search_dirs = [root, root / "apps/bionic/.internal"]
-    search_dirs.extend(installs)
-    files, seen = [], set()
-    for base in search_dirs:
-        if not base.is_dir():
-            continue
-        visited = 0
-        for current, dirs, names in os.walk(base, onerror=lambda _e: None):
-            folder = Path(current)
-            try:
-                depth = len(folder.relative_to(base).parts)
-            except ValueError:
-                dirs[:] = []
-                continue
-            dirs[:] = [d for d in dirs if d.casefold() not in SKIP_DIRS]
-            if depth >= 4:
-                dirs[:] = []
-            visited += 1
-            if visited > 1200:
-                break
-            for name in names:
-                low = name.casefold()
-                if low.endswith(".json") and any(token in low for token in ("setting", "config", "preference")):
-                    path = folder / name
-                    try:
-                        if path.stat().st_size <= 2 * 1024 * 1024 and str(path).casefold() not in seen:
-                            seen.add(str(path).casefold())
-                            files.append(path)
-                    except OSError:
-                        pass
-    values = []
-    for path in files:
-        try:
-            values.extend(_candidate_values(json.loads(path.read_text(encoding="utf-8"))))
-        except (OSError, json.JSONDecodeError):
-            continue
-    return values
-
-
-def model_search_roots(extra, root):
-    installs = installation_dirs()
-    candidates = [Path(p).expanduser() for p in extra]
-    candidates.extend(Path(os.environ[name]).expanduser() for name in ("BIONIC_MODELS_DIR", "LMSTUDIO_MODELS_DIR") if os.environ.get(name))
-    candidates.extend((root / "models", Path.home() / ".cache/lm-studio/models"))
-    for name in ("LMSTUDIO_HOME", "BIONIC_LMSTUDIO_HOME"):
-        if os.environ.get(name):
-            candidates.append(Path(os.environ[name]).expanduser() / "models")
-    candidates.extend(Path(value).expanduser() for value in configured_model_roots(root, installs))
-    for install in installs:
-        candidates.extend((install / "models", install / "resources/models"))
-        visited = 0
-        for current, dirs, _files in os.walk(install, onerror=lambda _e: None):
-            base = Path(current)
-            try:
-                depth = len(base.relative_to(install).parts)
-            except ValueError:
-                dirs[:] = []
-                continue
-            dirs[:] = [d for d in dirs if d.casefold() not in SKIP_DIRS]
-            if depth >= 5:
-                dirs[:] = []
-            visited += 1
-            if visited > 2500:
-                break
-            candidates.extend(base / d for d in dirs if d.casefold() == "models")
+def model_search_roots(extra, root, models):
+    """Use explicit roots and actual cached model directories; do not crawl app bundles."""
+    home = Path.home()
+    candidates = [Path(value).expanduser() for value in extra]
+    for name in ("BIONIC_MODELS_DIR", "LMSTUDIO_MODELS_DIR"):
+        value = os.environ.get(name)
+        if value:
+            candidates.append(Path(value).expanduser())
+    # LM Studio's documented per-user default plus the explicit Bionic data-root
+    # convention. Custom paths must be supplied via env or --scan-root.
+    candidates.extend((home / ".lmstudio/models", root / "models"))
+    candidates.extend(Path(model["diskPath"]) for model in models)
     result, seen = [], set()
     for candidate in candidates:
         try:
             path = Path(candidate).expanduser().resolve(strict=True)
             key = str(path).casefold()
             if path.is_dir() and key not in seen and is_fixed_directory(path):
-                seen.add(key)
                 result.append(path)
+                seen.add(key)
         except (OSError, ValueError, TypeError):
             continue
     return result
 
 
-def discover_gguf(extra, root):
-    files, skipped = set(), []
-    roots = model_search_roots(extra, root)
+def discover_gguf(extra, root, models):
+    found, skipped = set(), []
+    roots = model_search_roots(extra, root, models)
     for base in roots:
-        for current, dirs, names in os.walk(base, onerror=lambda _e: None):
-            dirs[:] = [d for d in dirs if d.casefold() not in SKIP_DIRS]
-            for name in names:
+        for current, dirs, files in os.walk(base, onerror=lambda _error: None):
+            dirs[:] = [name for name in dirs if name.casefold() not in SKIP_DIRS]
+            for name in files:
                 if name.casefold().endswith(".gguf"):
                     try:
-                        files.add(str((Path(current) / name).resolve()))
+                        found.add(str((Path(current) / name).resolve()))
                     except OSError:
                         continue
-    for item in extra:
-        if not is_fixed_directory(item):
-            skipped.append(f"ignored missing, non-fixed, or unreadable scan root: {item}")
-    return sorted(files), skipped, [str(p) for p in roots]
+    for value in extra:
+        if not is_fixed_directory(value):
+            skipped.append(f"ignored missing, non-fixed, or unreadable explicit scan root: {value}")
+    return sorted(found), skipped, [str(path) for path in roots]
 
 
 def memory_status():
@@ -288,7 +225,8 @@ def memory_status():
         _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong), ("totalPhys", ctypes.c_ulonglong),
                     ("availPhys", ctypes.c_ulonglong), ("totalPageFile", ctypes.c_ulonglong), ("availPageFile", ctypes.c_ulonglong),
                     ("totalVirtual", ctypes.c_ulonglong), ("availVirtual", ctypes.c_ulonglong), ("availExtendedVirtual", ctypes.c_ulonglong)]
-    status = Status(); status.length = ctypes.sizeof(status)
+    status = Status()
+    status.length = ctypes.sizeof(status)
     if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
         raise RuntimeError("Windows could not report physical memory")
     return status.totalPhys / GIB, status.availPhys / GIB
@@ -308,7 +246,7 @@ def hardware():
         names = value.get("gpus") or []
         if isinstance(names, str):
             names = [names]
-        return value.get("cpu") or "unknown", [str(x) for x in names if x]
+        return value.get("cpu") or "unknown", [str(name) for name in names if name]
     except (json.JSONDecodeError, TypeError):
         return "unknown", []
 
@@ -323,7 +261,7 @@ def nvidia_budget():
     try:
         rows = []
         for line in result.stdout.splitlines():
-            name, total, free = [x.strip() for x in line.split(",")]
+            name, total, free = [part.strip() for part in line.split(",")]
             total, free = int(total) / 1024, int(free) / 1024
             if total <= 0 or free < 0 or free > total:
                 return None
@@ -359,13 +297,14 @@ def loaded_local(lms):
 
 
 def estimate(lms, model, context, ratio):
-    candidates = list(dict.fromkeys(x for x in model["estimatorPaths"] if isinstance(x, str) and x and ":" not in x))
-    selected = model["selectedVariant"]
-    candidates.sort(key=lambda x: (0 if x.casefold() == selected.casefold() else 1 if not x.lower().endswith(".gguf") else 2))
-    accepted = {x.casefold() for x in model["acceptedModelNames"]}
+    candidates = list(dict.fromkeys(value for value in model["estimatorPaths"] if _model_key(value)))
+    selected = model["selectedVariant"].casefold()
+    candidates.sort(key=lambda value: (0 if value.casefold() == selected else 1))
+    accepted = {value.casefold() for value in model["acceptedModelNames"] if _model_key(value)}
     errors = []
     for candidate in candidates:
-        result = run([lms, "load", "--estimate-only", "--local", candidate, "-y", "--context-length", str(context), "--gpu", str(ratio)], 30)
+        result = run([lms, "load", "--estimate-only", "--local", candidate, "-y",
+                      "--context-length", str(context), "--gpu", str(ratio)], 30)
         output = result.stdout + result.stderr
         if result.returncode:
             detail = " ".join(output.split())[:220]
@@ -373,7 +312,7 @@ def estimate(lms, model, context, ratio):
                 errors.append(f"{candidate}: {detail}")
                 continue
             if re.search(r"no running LM Studio or Bionic app|failed to start or connect", output, re.I):
-                return None, "LOCAL_SERVICE_UNAVAILABLE: estimate-only cannot connect to a local Bionic/LM Studio service. Open Bionic on this machine and rerun SCAN; lms ps alone does not verify the estimator service. " + detail
+                return None, "LOCAL_SERVICE_UNAVAILABLE: estimate-only cannot connect to the local app service. Confirm the selected BIONIC_LMS_PATH belongs to the running Bionic/LM Studio installation and that its local service is active. lms ps is not a service health check. " + detail
             return None, f"estimate-only failed for {candidate}: {detail}"
         identity = re.search(r"^Model:\s*(.+?)\s*$", output, re.I | re.M)
         if not identity:
@@ -382,13 +321,14 @@ def estimate(lms, model, context, ratio):
         if identity.group(1).strip().casefold() not in accepted:
             errors.append(f"{candidate}: unexpected model identity {identity.group(1).strip()!r}")
             continue
-        match = re.search(r"^Context Length:\s*([\d,]+)\s*$", output, re.I | re.M)
-        if not match or int(match.group(1).replace(",", "")) != context:
+        context_match = re.search(r"^Context Length:\s*([\d,]+)\s*$", output, re.I | re.M)
+        if not context_match or int(context_match.group(1).replace(",", "")) != context:
             return None, "estimator context did not match request"
         factors = {"b": 1, "byte": 1, "bytes": 1, "kb": 1e3, "kib": 1024, "mb": 1e6, "mib": 1024**2,
                    "gb": 1e9, "gib": GIB, "tb": 1e12, "tib": 1024**4}
         values = {}
-        for label, amount, unit in re.findall(r"Estimated (Total Memory|GPU Memory):\s*([\d.,]+)\s*(bytes?|[KMGT]i?B)\b", output, re.I):
+        pattern = r"Estimated (Total Memory|GPU Memory):\s*([\d.,]+)\s*(bytes?|[KMGT]i?B)\b"
+        for label, amount, unit in re.findall(pattern, output, re.I):
             values[label.lower()] = float(amount.replace(",", "")) * factors[unit.lower()] / GIB
         if "total memory" not in values or "gpu memory" not in values:
             return None, "total/GPU memory estimate missing"
@@ -396,7 +336,7 @@ def estimate(lms, model, context, ratio):
         if total <= 0 or gpu < 0 or gpu > total:
             return None, "invalid memory estimate"
         return (total, gpu), None
-    return None, "no verified local alias matched; " + (errors[-1] if errors else "no safe aliases")
+    return None, "no verified identifier alias matched; " + (errors[-1] if errors else "no safe identifier aliases")
 
 
 def safe_config(config_root, model_path):
@@ -411,7 +351,7 @@ def safe_config(config_root, model_path):
 
 
 def upsert(fields, key, value):
-    matches = [i for i, item in enumerate(fields) if isinstance(item, dict) and item.get("key") == key]
+    matches = [index for index, item in enumerate(fields) if isinstance(item, dict) and item.get("key") == key]
     if not matches:
         fields.append({"key": key, "value": value})
     else:
@@ -420,27 +360,38 @@ def upsert(fields, key, value):
             del fields[index]
 
 
-def atomic_write(target, data):
-    target.parent.mkdir(parents=True, exist_ok=True)
-    backup = target.with_name(target.name + "." + datetime.now().strftime("%Y%m%d-%H%M%S") + ".bak") if target.exists() else None
-    if backup:
-        shutil.copy2(target, backup)
-    temp = target.with_name(target.name + f".{os.getpid()}.tmp")
+def atomic_batch_write(plans):
+    """Stage and verify every file first; roll back earlier replacements on failure."""
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    staged, backups, replaced = [], {}, []
     try:
-        temp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        if json.loads(temp.read_text(encoding="utf-8")) != data:
-            raise RuntimeError("temporary config verification failed")
-        os.replace(temp, target)
-        if json.loads(target.read_text(encoding="utf-8")) != data:
-            raise RuntimeError("written config verification failed")
+        for index, (target, data) in enumerate(plans):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            backup = target.with_name(target.name + f".{stamp}.{index}.bak") if target.exists() else None
+            if backup:
+                shutil.copy2(target, backup)
+            backups[target] = backup
+            temp = target.with_name(target.name + f".{os.getpid()}.{index}.tmp")
+            temp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            if json.loads(temp.read_text(encoding="utf-8")) != data:
+                raise RuntimeError(f"temporary config verification failed: {target}")
+            staged.append((target, temp, data))
+        for target, temp, expected in staged:
+            os.replace(temp, target)
+            replaced.append(target)
+            if json.loads(target.read_text(encoding="utf-8")) != expected:
+                raise RuntimeError(f"written config verification failed: {target}")
     except Exception:
-        temp.unlink(missing_ok=True)
-        if backup:
-            shutil.copy2(backup, target)
-        elif target.exists():
-            target.unlink()
+        for target in reversed(replaced):
+            backup = backups[target]
+            if backup:
+                shutil.copy2(backup, target)
+            elif target.exists():
+                target.unlink()
+        for _target, temp, _data in staged:
+            temp.unlink(missing_ok=True)
         raise
-    return backup
+    return backups
 
 
 def main():
@@ -463,13 +414,11 @@ def main():
     if not root.is_absolute() or not root.is_dir():
         raise RuntimeError("Bionic data root missing; set --bionic-root or BIONIC_LMSTUDIO_HOME")
     lms = lms_path(home)
-    if not lms:
-        raise RuntimeError("lms.exe not found; set BIONIC_LMS_PATH")
-
     models, skipped = scan_cache(root)
-    discovered, discovery_skipped, model_roots = discover_gguf(args.scan_root + [m["diskPath"] for m in models], root)
-    model_dirs = [Path(m["diskPath"]).resolve() for m in models]
-    unmatched = [p for p in discovered if not any(Path(p).resolve().is_relative_to(d) for d in model_dirs)]
+    discovered, discovery_skipped, search_roots = discover_gguf(args.scan_root, root, models)
+    model_dirs = [Path(model["diskPath"]).resolve() for model in models]
+    unmatched = [path for path in discovered if not any(Path(path).resolve().is_relative_to(directory) for directory in model_dirs)]
+
     physical, available = memory_status()
     gpu = nvidia_budget()
     cpu, gpus = hardware()
@@ -488,18 +437,17 @@ def main():
               "ramReserveGiB": RAM_RESERVE_GIB, "theoreticalHostRamBudgetGiB": round(theoretical_host, 2),
               "liveSafeHostRamBudgetGiB": round(live_host, 2), "modelBudgetGiB": round(host_budget + (vram or 0), 2),
               "dedicatedVramBudgetGiB": round(vram, 2) if vram is not None else None, "integratedGpu": integrated,
-              "fixedLocalDrives": fixed_volume_roots(), "modelSearchRoots": model_roots,
+              "fixedLocalDrives": fixed_volume_roots(), "modelSearchRoots": search_roots,
               "localCachedModelCount": len(models), "discoveredGgufFiles": len(discovered),
               "discoveredButNotMatchedToBionicLocalCache": len(unmatched), "unmatchedGgufExamples": unmatched[:50],
               "skippedRows": skipped + discovery_skipped, "inventoryScope": "host-only; explicit deviceIdentifier=null cache rows",
               "mode": "apply" if args.apply else "read-only scan"}
     print(json.dumps(report, indent=2, ensure_ascii=False))
     if unmatched:
-        print("DISCOVERY ONLY: files without a verified local Bionic cache identity are not estimated or tuned.")
+        print("DISCOVERY ONLY: GGUF files without a verified local Bionic cache identity are not estimated or tuned.")
 
     config_root = root / "apps/bionic/.internal/user-concrete-model-default-config"
-    plans, failures = [], []
-    seen_targets = set()
+    plans, failures, seen_targets = [], [], set()
     for model in models:
         try:
             target = safe_config(config_root, model["path"])
@@ -510,7 +458,7 @@ def main():
             current = json.loads(target.read_text(encoding="utf-8")) if target.exists() else {"preset": "", "operation": {"fields": []}, "load": {"fields": []}}
             if not isinstance(current, dict) or not isinstance(current.get("load"), dict) or not isinstance(current["load"].get("fields"), list):
                 raise ValueError("unrecognized per-model config schema")
-            choices = sorted({min(model["maxContextLength"], c) for c in (model["maxContextLength"], 32768, 16384, 8192, MIN_CONTEXT) if c >= MIN_CONTEXT}, reverse=True)
+            choices = sorted({min(model["maxContextLength"], value) for value in (model["maxContextLength"], 32768, 16384, 8192, MIN_CONTEXT) if value >= MIN_CONTEXT}, reverse=True)
             fit = None
             for context in choices:
                 memory, error = estimate(lms, model, context, args.gpu_ratio)
@@ -533,20 +481,20 @@ def main():
         except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
             failures.append((model["variantKey"], str(exc)))
 
-    # APPLY is transactional at the planning level: never write a subset if any model estimate is unverified.
     for model, target, current, proposal, context, total, gpu_est in plans:
         print(f"{'CHANGE' if proposal != current else 'OK'} {model['variantKey']}: context={context}, total={total:.2f} GiB, GPU-estimate={gpu_est:.2f} GiB, disk={model['diskPath']}")
     for name, error in failures:
         print(f"UNVERIFIED SKIP {name}: {error}")
     if args.apply and failures:
-        print("APPLY ABORTED: at least one model could not be fully verified; no config files were written.")
+        print("APPLY ABORTED: at least one model was not fully verified; no config files were written.")
     elif args.apply:
-        for model, target, current, proposal, _context, _total, _gpu_est in plans:
-            if proposal != current:
-                backup = atomic_write(target, proposal)
-                print(f"APPLY verified={target}" + (f" backup={backup}" if backup else ""))
+        changed = [(target, proposal) for _model, target, current, proposal, _ctx, _total, _gpu in plans if proposal != current]
+        backups = atomic_batch_write(changed) if changed else {}
+        for target, _proposal in changed:
+            backup = backups[target]
+            print(f"APPLY verified={target}" + (f" backup={backup}" if backup else ""))
     print("No remote LM Link models were inspected, loaded, unloaded, or modified.")
-    print("SCAN is read-only. APPLY uses current available RAM and writes nothing unless every planned model is verified.")
+    print("SCAN is read-only. APPLY writes nothing unless every cached model is verified and all files stage successfully.")
 
 
 if __name__ == "__main__":
