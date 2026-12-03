@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Windows tuner wrapper: report config targets, ensure lms is available, unload locals on APPLY."""
+"""Windows tuner wrapper: report config targets and unload locals only on APPLY."""
 import importlib.util
 import json
 import re
-import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -17,7 +16,6 @@ SPEC.loader.exec_module(tuner)
 _original_safe_config_path = tuner.safe_config_path
 _original_atomic_write = tuner.atomic_write
 _original_loaded_local = tuner.loaded_local
-_service_ready = set()
 
 
 def _managed_values(data):
@@ -52,68 +50,28 @@ def atomic_write(target, data):
     return backup
 
 
-def ensure_lms_service(lms):
-    """Keep Bionic/LM Studio open; start the lms daemon only if CLI cannot reach it."""
-    if lms in _service_ready:
-        return
-
-    def ps_inventory():
-        result = tuner.run([lms, "ps", "--json"], timeout=15)
-        if result.returncode:
-            return None, " ".join((result.stderr or result.stdout).split())[:240]
-        try:
-            rows = json.loads(result.stdout)
-        except json.JSONDecodeError:
-            return None, "lms ps --json returned invalid JSON"
-        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-            return None, "lms ps --json returned an unrecognized inventory"
-        return rows, None
-
-    _rows, error = ps_inventory()
-    if error:
-        start = tuner.run([lms, "daemon", "up"], timeout=20)
-        start_detail = " ".join((start.stderr or start.stdout).split())[:240]
-        deadline = time.monotonic() + 25
-        while time.monotonic() < deadline:
-            time.sleep(1)
-            _rows, error = ps_inventory()
-            if not error:
-                _service_ready.add(lms)
-                print("LMS SERVICE ready after daemon startup; Bionic UI was not closed")
-                return
-        raise RuntimeError(
-            "Cannot reach the local LM Studio/Bionic service. Attempted 'lms daemon up' and "
-            f"waited 25 seconds; daemon exit={start.returncode}, detail="
-            f"{start_detail or error or 'no diagnostic output'}. Start/open Bionic manually and retry."
-        )
-
-    _service_ready.add(lms)
-
-
 def estimate(lms, model, context, ratio):
-    """Try cache-backed model keys before filenames; validate target case-insensitively."""
-    ensure_lms_service(lms)
+    """Estimate against cache-backed local keys directly; do not start a daemon.
+
+    `lms ps` and estimate-only can use different Bionic code paths. A failed
+    preflight `ps`/daemon startup must not prevent the estimate command itself
+    from trying the live Bionic service.
+    """
     candidates = model.get("estimatorPaths") or [model["path"]]
     selected = [model.get("selectedVariant"), model.get("path")]
     selected_folded = {value.casefold() for value in selected if isinstance(value, str)}
+    candidates = list(dict.fromkeys(
+        value for value in candidates
+        if isinstance(value, str) and value and ":" not in value
+    ))
+    candidates.sort(key=lambda value: (
+        0 if value.casefold() in selected_folded else
+        1 if not value.lower().endswith(".gguf") else 2
+    ))
 
-    # Bionic's model key (publisher/name, optionally with a quantization suffix)
-    # is resolvable by `lms load`; a nested GGUF filename often is not. Try the
-    # cache's canonical identifiers first, retaining filename aliases as fallback.
-    candidates = sorted(
-        dict.fromkeys(value for value in candidates
-                      if isinstance(value, str) and value and ":" not in value),
-        key=lambda value: (
-            0 if value.casefold() in selected_folded else
-            1 if not value.lower().endswith(".gguf") else 2,
-            candidates.index(value) if value in candidates else 0,
-        ),
-    )
     accepted = {value.casefold() for value in
                 (model.get("acceptedModelNames") or candidates)
                 if isinstance(value, str)}
-    # The canonical cache identity and its unquantized base are always valid
-    # expected forms, even when older cache rows omit them from alias metadata.
     for value in selected:
         if isinstance(value, str) and value:
             accepted.add(value.casefold())
@@ -121,8 +79,9 @@ def estimate(lms, model, context, ratio):
 
     errors = []
     for candidate in candidates:
-        result = tuner.run([str(lms), "load", "--estimate-only", "--local", candidate, "-y",
-                            "--context-length", str(context), "--gpu", str(ratio)], timeout=25)
+        command = [str(lms), "load", "--estimate-only", "--local", candidate, "-y",
+                   "--context-length", str(context), "--gpu", str(ratio)]
+        result = tuner.run(command, timeout=25)
         output = result.stdout + result.stderr
         if result.returncode:
             detail = " ".join(output.split())[:220]
@@ -162,8 +121,7 @@ def estimate(lms, model, context, ratio):
 
 
 def loaded_local(lms):
-    """Unload only local instances by a verified CLI key, then confirm none remain."""
-    ensure_lms_service(lms)
+    """Unload only local instances on APPLY, based on the CLI's live inventory."""
     rows = _original_loaded_local(lms)
     if not rows:
         print("UNLOAD: no local model instances loaded")
@@ -181,7 +139,7 @@ def loaded_local(lms):
             )
         if model_key in unloaded:
             continue
-        result = tuner.run([lms, "unload", model_key], timeout=45)
+        result = tuner.run([str(lms), "unload", model_key], timeout=45)
         output = (result.stdout + result.stderr).strip()
         if result.returncode:
             raise RuntimeError(f"Could not unload local model {model_key!r}: {output[:300]}")
