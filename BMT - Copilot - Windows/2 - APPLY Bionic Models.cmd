@@ -6,7 +6,7 @@ set /p "CONFIRM=Type APPLY to write defaults for verified local GGUF models only
 if /i not "%CONFIRM%"=="APPLY" (echo Apply cancelled. No settings changed.& pause& exit /b 0)
 where py >nul 2>nul
 if errorlevel 1 (set "PYTHON=python") else (set "PYTHON=py -3")
-%PYTHON% "%SCRIPT_DIR%bionic_model_tuner_windows_localfix.py" --profile windows --apply --confirm APPLY %* > "%REPORT%" 2>&1
+%PYTHON% "%SCRIPT_DIR%bionic_model_tuner_windows.py" --profile windows --apply --confirm APPLY %* > "%REPORT%" 2>&1
 set "RESULT=%ERRORLEVEL%"
 type "%REPORT%"
 if not "%RESULT%"=="0" echo Apply failed with exit code %RESULT%.
