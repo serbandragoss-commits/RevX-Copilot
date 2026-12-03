@@ -2,6 +2,7 @@
 """Windows tuner wrapper: report config targets, ensure lms is available, unload locals on APPLY."""
 import importlib.util
 import json
+import re
 import time
 from pathlib import Path
 
@@ -16,7 +17,6 @@ SPEC.loader.exec_module(tuner)
 _original_safe_config_path = tuner.safe_config_path
 _original_atomic_write = tuner.atomic_write
 _original_loaded_local = tuner.loaded_local
-_original_estimate = tuner.estimate
 _service_ready = set()
 
 
@@ -69,14 +69,14 @@ def ensure_lms_service(lms):
             return None, "lms ps --json returned an unrecognized inventory"
         return rows, None
 
-    rows, error = ps_inventory()
+    _rows, error = ps_inventory()
     if error:
         start = tuner.run([lms, "daemon", "up"], timeout=20)
         start_detail = " ".join((start.stderr or start.stdout).split())[:240]
         deadline = time.monotonic() + 25
         while time.monotonic() < deadline:
             time.sleep(1)
-            rows, error = ps_inventory()
+            _rows, error = ps_inventory()
             if not error:
                 _service_ready.add(lms)
                 print("LMS SERVICE ready after daemon startup; Bionic UI was not closed")
@@ -91,8 +91,74 @@ def ensure_lms_service(lms):
 
 
 def estimate(lms, model, context, ratio):
+    """Try cache-backed model keys before filenames; validate target case-insensitively."""
     ensure_lms_service(lms)
-    return _original_estimate(lms, model, context, ratio)
+    candidates = model.get("estimatorPaths") or [model["path"]]
+    selected = [model.get("selectedVariant"), model.get("path")]
+    selected_folded = {value.casefold() for value in selected if isinstance(value, str)}
+
+    # Bionic's model key (publisher/name, optionally with a quantization suffix)
+    # is resolvable by `lms load`; a nested GGUF filename often is not. Try the
+    # cache's canonical identifiers first, retaining filename aliases as fallback.
+    candidates = sorted(
+        dict.fromkeys(value for value in candidates
+                      if isinstance(value, str) and value and ":" not in value),
+        key=lambda value: (
+            0 if value.casefold() in selected_folded else
+            1 if not value.lower().endswith(".gguf") else 2,
+            candidates.index(value) if value in candidates else 0,
+        ),
+    )
+    accepted = {value.casefold() for value in
+                (model.get("acceptedModelNames") or candidates)
+                if isinstance(value, str)}
+    # The canonical cache identity and its unquantized base are always valid
+    # expected forms, even when older cache rows omit them from alias metadata.
+    for value in selected:
+        if isinstance(value, str) and value:
+            accepted.add(value.casefold())
+            accepted.add(value.split("@", 1)[0].casefold())
+
+    errors = []
+    for candidate in candidates:
+        result = tuner.run([str(lms), "load", "--estimate-only", "--local", candidate, "-y",
+                            "--context-length", str(context), "--gpu", str(ratio)], timeout=25)
+        output = result.stdout + result.stderr
+        if result.returncode:
+            detail = " ".join(output.split())[:220]
+            errors.append(f"{candidate}: {detail}")
+            if re.search(r"model not found|no model found|could not find|unable to find", output, re.I):
+                continue
+            return None, f"estimate-only failed for local cache alias {candidate}: {detail}"
+
+        identity = re.search(r"^Model:\s*(.+?)\s*$", output, re.I | re.M)
+        if not identity:
+            errors.append(f"{candidate}: estimator omitted model identity")
+            continue
+        reported = identity.group(1).strip()
+        if reported.casefold() not in accepted:
+            errors.append(f"{candidate}: resolved to unexpected model {reported!r}")
+            continue
+
+        context_match = re.search(r"^Context Length:\s*([\d,]+)\s*$", output, re.I | re.M)
+        if not context_match or int(context_match.group(1).replace(",", "")) != context:
+            return None, "estimator context did not match request"
+        factors = {"b": 1, "byte": 1, "bytes": 1, "kb": 1e3, "kib": 1024,
+                   "mb": 1e6, "mib": 1024**2, "gb": 1e9, "gib": tuner.GIB,
+                   "tb": 1e12, "tib": 1024**4}
+        pattern = r"Estimated (Total Memory|GPU Memory):\s*([\d.,]+)\s*(bytes?|[KMGT]i?B)\b"
+        values = {}
+        for label, amount, unit in re.findall(pattern, output, re.I):
+            values[label.lower()] = float(amount.replace(",", "")) * factors[unit.lower()] / tuner.GIB
+        if "total memory" not in values or "gpu memory" not in values:
+            return None, "total/GPU memory estimate missing"
+        total, gpu = values["total memory"], values["gpu memory"]
+        if total <= 0 or gpu < 0 or gpu > total:
+            return None, "invalid memory estimate"
+        return (total, gpu), None
+
+    detail = errors[-1] if errors else "no safe local cache aliases available"
+    return None, "no verified local cache model key matched; " + detail
 
 
 def loaded_local(lms):

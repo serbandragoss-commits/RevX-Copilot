@@ -8,6 +8,8 @@ Run `1 - SCAN Bionic Models.cmd`. Scan is read-only. It reads Bionic's local mod
 
 GGUF files discovered outside an eligible Bionic local-cache record are reported as discovery-only and are not estimated or changed: a file path alone is insufficient to prove Bionic's exact local model identity/config target.
 
+The estimator tries cache-backed model keys (publisher/model and variant identifiers) before GGUF filenames, uses `lms load --estimate-only --local` without `--exact`, and verifies the returned model identity before accepting an estimate. Unmatched or ambiguous resolutions are skipped rather than applied to another model.
+
 ## Apply
 
 Review the report, then run `2 - APPLY Bionic Models.cmd`. It requires typing `APPLY`, unloads verified local models through `lms` before applying, requires an understood local inventory/config schema and a successful estimate-only result, backs up changed JSON, and verifies the write. No global settings, guardrails, sampling, concurrency, or remote device settings are changed. Settings apply at next model load.
