@@ -1,17 +1,17 @@
 # Bionic Model Tuner — Windows host-only
 
-Windows-only tuner. It reads Bionic's local model-index cache and admits only local GGUF rows explicitly scoped to this device (`deviceIdentifier=null`). Other-device LM Link rows are never unloaded, estimated, or tuned.
+Separate Windows implementation; the existing macOS files are untouched. It runs only on the current Windows host. It does not connect to, discover, query, load, or tune other LM Link devices.
 
 ## Scan
 
-Run `1 - SCAN Bionic Models.cmd` with Bionic open and local models manually ejected. SCAN reports exact config targets, measures memory, and estimates candidate contexts without writing settings.
+Run `1 - SCAN Bionic Models.cmd`. Scan is read-only. It reads Bionic's local model-index cache and admits only local GGUF rows whose `deviceIdentifier` is null, whose model directory exists on a fixed local drive, and whose identity is unambiguous. It checks fixed disks and accepts extra locations through repeatable `--scan-root` arguments.
 
-The estimator uses `lms load --estimate-only --local` and intentionally omits `--exact`, which can prevent Bionic from resolving indexed model aliases. Each candidate alias comes only from a verified local cache row, and SCAN verifies the CLI-reported model identity before accepting estimates. A mismatched model is rejected; it is never used for recommendations or writes.
+GGUF files discovered outside an eligible Bionic local-cache record are reported as discovery-only and are not estimated or changed: a file path alone is insufficient to prove Bionic's exact local model identity/config target.
 
 ## Apply
 
-Review the SCAN report and run `2 - APPLY Bionic Models.cmd` with local models ejected. APPLY checks live memory, writes only eligible per-model JSON defaults, and verifies each write. Existing files are backed up. Settings apply on the model's next load.
+Review the report, then run `2 - APPLY Bionic Models.cmd`. It requires typing `APPLY`, unloads verified local models through `lms` before applying, requires an understood local inventory/config schema and a successful estimate-only result, backs up changed JSON, and verifies the write. No global settings, guardrails, sampling, concurrency, or remote device settings are changed. Settings apply at next model load.
 
-The scripts never terminate Bionic or `lms.exe`, and do not automatically unload models. Remote LM Link instances are not targeted. If the CLI reports that it cannot reach Bionic, keep Bionic open and verify the same `lms` command works in the current Windows account before retrying.
+For dedicated NVIDIA GPUs, a verified single-device `nvidia-smi` reading is required for APPLY. For integrated GPUs, the GPU estimate is treated as part of system RAM, not added as separate VRAM. Ambiguous multi-GPU and unverified cases fail closed.
 
-Requirements: Windows 10/11, Python 3, Bionic/LM Studio with a working local `lms` CLI connection. Dedicated NVIDIA APPLY requires a verified single-device `nvidia-smi` reading. Unmatched GGUF files are report-only.
+Requirements: Windows 10/11, Python 3, Bionic/LM Studio `lms.exe`. Set `BIONIC_LMS_PATH` or pass `--bionic-root` if installed outside defaults.
