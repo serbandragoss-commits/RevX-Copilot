@@ -22,6 +22,8 @@ MIN_CONTEXT = 4096
 CONTEXT_KEY = "llm.load.contextLength"
 OFFLOAD_KEY = "llm.load.llama.acceleration.offloadRatio"
 AUTOFIT_KEY = "llm.load.llama.autoFit"
+TOTAL_RAM_RESERVE_GIB = 5.0
+LIVE_RAM_RESERVE_GIB = 2.0
 
 
 def run(command, timeout=30):
@@ -93,6 +95,22 @@ def scan_cache(root):
         if not model_path or relative.is_absolute() or ".." in relative.parts or ":" in model_path:
             skipped.append("unsafe local GGUF identifier")
             continue
+
+        # Bionic cache schema varies by version. Keep local-only aliases as CLI
+        # estimator candidates rather than assuming defaultIdentifier is accepted by lms.
+        aliases = []
+        for key in ("path", "indexedModelIdentifier", "originalIndexedModelIdentifier",
+                    "cacheIndexedModelIdentifier", "cacheOriginalIndexedModelIdentifier",
+                    "cacheConcreteModelIndexedModelIdentifier", "defaultIdentifier"):
+            value = row.get(key)
+            if isinstance(value, str) and value and ":" not in value and value not in aliases:
+                aliases.append(value)
+                base_value = value.split("@", 1)[0]
+                if base_value and base_value not in aliases:
+                    aliases.append(base_value)
+        for value in (identifier, model_path):
+            if value and value not in aliases:
+                aliases.append(value)
         key = (str(Path(directory).resolve()).casefold(), identifier)
         if key in seen:
             continue
@@ -100,7 +118,8 @@ def scan_cache(root):
         eligible.append({"path": model_path, "variantKey": identifier,
                          "maxContextLength": context, "format": "gguf",
                          "diskPath": str(Path(directory).resolve()),
-                         "selectedVariant": identifier})
+                         "selectedVariant": identifier, "estimatorPaths": aliases,
+                         "acceptedModelNames": aliases + [model_path, identifier]})
     return eligible, skipped
 
 
@@ -206,46 +225,72 @@ def loaded_local(lms):
 
 
 def estimate(lms, model, context, ratio):
-    result = run([lms, "load", "--estimate-only", "--exact", "--local", model["path"], "-y",
-                  "--context-length", str(context), "--gpu", str(ratio)], timeout=25)
-    output = result.stdout + result.stderr
-    if result.returncode:
-        return None, "estimate-only failed: " + " ".join(output.split())[:220]
-    match = re.search(r"^Model:\s*(.+?)\s*$", output, re.I | re.M)
-    if match and match.group(1).strip() not in {
-            model["path"], model["variantKey"], model["path"].split("/")[-1]}:
-        return None, "estimator target did not match exact local model"
-    context_match = re.search(r"^Context Length:\s*([\d,]+)\s*$", output, re.I | re.M)
-    if not context_match or int(context_match.group(1).replace(",", "")) != context:
-        return None, "estimator context did not match request"
-    factors = {"b": 1, "byte": 1, "bytes": 1, "kb": 1e3, "kib": 1024,
-               "mb": 1e6, "mib": 1024**2, "gb": 1e9, "gib": GIB,
-               "tb": 1e12, "tib": 1024**4}
-    pattern = r"Estimated (Total Memory|GPU Memory):\s*([\d.,]+)\s*(bytes?|[KMGT]i?B)\b"
-    values = {}
-    for label, amount, unit in re.findall(pattern, output, re.I):
-        values[label.lower()] = float(amount.replace(",", "")) * factors[unit.lower()] / GIB
-    if "total memory" not in values or "gpu memory" not in values:
-        return None, "total/GPU memory estimate missing"
-    total, gpu = values["total memory"], values["gpu memory"]
-    if total <= 0 or gpu < 0 or gpu > total:
-        return None, "invalid memory estimate"
-    return (total, gpu), None
+    """Try only exact aliases from this explicitly local Bionic cache row."""
+    candidates = model.get("estimatorPaths") or [model["path"]]
+    accepted = set(model.get("acceptedModelNames") or candidates)
+    errors = []
+    for candidate in candidates:
+        if not isinstance(candidate, str) or not candidate or ":" in candidate:
+            continue
+        result = run([lms, "load", "--estimate-only", "--exact", "--local", candidate, "-y",
+                      "--context-length", str(context), "--gpu", str(ratio)], timeout=25)
+        output = result.stdout + result.stderr
+        if result.returncode:
+            detail = " ".join(output.split())[:220]
+            errors.append(detail)
+            if re.search(r"model not found|no model found", output, re.I):
+                continue
+            return None, "estimate-only failed for local cache alias " + candidate + ": " + detail
+        match = re.search(r"^Model:\s*(.+?)\s*$", output, re.I | re.M)
+        if not match:
+            return None, "estimator omitted model identity; exact target cannot be verified"
+        reported_model = match.group(1).strip()
+        if reported_model not in accepted:
+            return None, f"estimator target mismatch: tried {candidate!r}, CLI reported {reported_model!r}"
+        context_match = re.search(r"^Context Length:\s*([\d,]+)\s*$", output, re.I | re.M)
+        if not context_match or int(context_match.group(1).replace(",", "")) != context:
+            return None, "estimator context did not match request"
+        factors = {"b": 1, "byte": 1, "bytes": 1, "kb": 1e3, "kib": 1024,
+                   "mb": 1e6, "mib": 1024**2, "gb": 1e9, "gib": GIB,
+                   "tb": 1e12, "tib": 1024**4}
+        pattern = r"Estimated (Total Memory|GPU Memory):\s*([\d.,]+)\s*(bytes?|[KMGT]i?B)\b"
+        values = {}
+        for label, amount, unit in re.findall(pattern, output, re.I):
+            values[label.lower()] = float(amount.replace(",", "")) * factors[unit.lower()] / GIB
+        if "total memory" not in values or "gpu memory" not in values:
+            return None, "total/GPU memory estimate missing"
+        total, gpu = values["total memory"], values["gpu memory"]
+        if total <= 0 or gpu < 0 or gpu > total:
+            return None, "invalid memory estimate"
+        return (total, gpu), None
+    detail = errors[-1] if errors else "no safe local cache aliases available"
+    return None, "no exact local model alias matched; last CLI response: " + detail
 
 
-def target_budget(profile, physical, available, gpu, gpu_names):
+def memory_budgets(profile, physical, available, gpu, gpu_names):
+    """Separate theoretical RAM capacity from safe current headroom.
+
+    Scan estimates the hardware-capacity plan: total physical RAM minus 5 GiB.
+    APPLY still checks current available memory minus a reserve, so a busy host
+    cannot be overcommitted just because it has large installed RAM.
+    """
     integrated = is_integrated_only(gpu_names)
-    reserve = 3.0 if profile == "claw8" else 2.0
-    fraction = .55 if profile == "claw8" else .70
-    system_budget = min(physical * fraction, max(0.0, available - reserve))
+    theoretical_host = max(0.0, physical - TOTAL_RAM_RESERVE_GIB)
+    live_host = max(0.0, available - LIVE_RAM_RESERVE_GIB)
+    if profile == "claw8":
+        live_host = max(0.0, available - 3.0)
+    vram_budget = None if integrated or gpu is None else gpu["budget"]
+    return theoretical_host, live_host, vram_budget, integrated
+
+
+def fits_budget(memory, host_budget, vram_budget, integrated):
+    total, gpu_est = memory
     if integrated:
-        return min(system_budget, 16.0) if profile == "claw8" else system_budget, None, \
-            "integrated GPU shares system RAM; memory counted once", True
-    if gpu:
-        return system_budget + gpu["budget"], gpu["budget"], \
-            "host RAM and dedicated NVIDIA VRAM budgets", False
-    # Do not classify unknown GPU hardware as integrated or pretend its VRAM is known.
-    return system_budget, None, "system RAM only; GPU type/VRAM unverified", False
+        # Integrated graphics share RAM; GPU allocation is already within total.
+        return total <= host_budget
+    if vram_budget is not None:
+        return gpu_est <= vram_budget and total - gpu_est <= host_budget
+    return total <= host_budget
 
 
 def safe_config_path(config_root, model_path):
@@ -318,8 +363,6 @@ def main():
         raise RuntimeError("lms.exe not found; set BIONIC_LMS_PATH")
 
     models, skipped = scan_cache(root)
-    # Search verified model directories directly from cache. This handles custom paths
-    # like D:\\LMStudio\\models without a hard-coded folder-name guess.
     discovery_roots = list(args.scan_root) + [model["diskPath"] for model in models]
     discovered, discovery_skipped = discover_gguf(discovery_roots)
     model_dirs = {str(Path(model["diskPath"]).resolve()).casefold() for model in models}
@@ -329,9 +372,8 @@ def main():
     physical, available = memory_status()
     gpu, gpu_error = nvidia_budget()
     cpu, gpus = hardware()
-    budget, vram_budget, basis, integrated = target_budget(args.profile, physical, available, gpu, gpus)
-    if args.profile == "claw8":
-        budget = min(budget, 16.0)
+    theoretical_host, live_host, vram_budget, integrated = memory_budgets(
+        args.profile, physical, available, gpu, gpus)
     if args.apply:
         loaded = loaded_local(lms)
         if loaded:
@@ -339,12 +381,20 @@ def main():
         if not integrated and gpu is None:
             raise RuntimeError("GPU type/VRAM is unverified; refusing APPLY")
 
+    # SCAN reports/plans to hardware capacity (RAM minus 5 GiB). APPLY uses
+    # live headroom and the same independently verified VRAM constraint.
+    active_host_budget = live_host if args.apply else theoretical_host
+    report_budget = active_host_budget + (vram_budget or 0.0)
     report = {"computer": os.environ.get("COMPUTERNAME", "unknown"), "os": "Windows",
               "profile": args.profile, "cpu": cpu, "gpus": gpus,
               "physicalRamGiB": round(physical, 2), "availableRamGiB": round(available, 2),
-              "modelBudgetGiB": round(budget, 2),
+              "ramReserveGiB": TOTAL_RAM_RESERVE_GIB,
+              "theoreticalHostRamBudgetGiB": round(theoretical_host, 2),
+              "liveSafeHostRamBudgetGiB": round(live_host, 2),
+              "modelBudgetGiB": round(report_budget, 2),
               "dedicatedVramBudgetGiB": round(vram_budget, 2) if vram_budget is not None else None,
-              "memoryBudgetBasis": basis, "integratedGpu": integrated,
+              "memoryBudgetBasis": "SCAN: physical RAM minus 5 GiB; APPLY: current available RAM minus reserve; dedicated VRAM checked separately",
+              "integratedGpu": integrated,
               "fixedLocalDrives": fixed_volume_roots(), "localCachedModelCount": len(models),
               "discoveredGgufFiles": len(discovered), "discoveredButNotMatchedToBionicLocalCache": len(unmatched),
               "unmatchedGgufExamples": unmatched[:50], "skippedRows": skipped + discovery_skipped,
@@ -372,18 +422,11 @@ def main():
                 memory, error = estimate(lms, model, context, args.gpu_ratio)
                 if error:
                     raise RuntimeError(error)
-                total, gpu_est = memory
-                if integrated:
-                    fits = total <= budget
-                elif vram_budget is not None:
-                    fits = gpu_est <= vram_budget and total - gpu_est <= max(0.0, budget - vram_budget)
-                else:
-                    fits = total <= budget
-                if fits:
-                    fit = (context, total, gpu_est)
+                if fits_budget(memory, active_host_budget, vram_budget, integrated):
+                    fit = (context, memory[0], memory[1])
                     break
             if fit is None:
-                print(f"UNSUITABLE SKIP {name}: no tested context fits verified memory budget")
+                print(f"UNSUITABLE SKIP {name}: no tested context fits {'live-safe' if args.apply else 'physical-RAM-minus-5-GiB'} budget")
                 continue
             context, total_estimate, gpu_estimate = fit
             proposal = json.loads(json.dumps(current))
@@ -400,7 +443,8 @@ def main():
         except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
             print(f"UNVERIFIED SKIP {name}: {exc}")
     print("No remote LM Link models were inspected, loaded, unloaded, or modified.")
-    print("Changes apply on next model load. Discovered files without a matching verified local Bionic cache row are not tuned.")
+    print("SCAN recommendations use physical RAM minus 5 GiB. APPLY is additionally capped by current free RAM.")
+    print("Changes apply on next model load; discovered files without a matching verified local Bionic cache row are not tuned.")
 
 
 if __name__ == "__main__":
