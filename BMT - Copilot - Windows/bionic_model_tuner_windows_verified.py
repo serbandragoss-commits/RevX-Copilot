@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Windows tuner wrapper: report config targets and unload only exact local cache models."""
+"""Windows tuner wrapper: discover Bionic's CLI and unload only verified local models."""
 import importlib.util
 import json
 import os
 import shutil
+import subprocess
 import time
 from pathlib import Path
 
@@ -55,22 +56,83 @@ def atomic_write(target, data):
     return backup
 
 
+def _running_bionic_paths():
+    """Ask Windows for the executable path of the running Bionic process."""
+    if os.name != "nt":
+        return []
+    script = (
+        "$ErrorActionPreference='SilentlyContinue'; "
+        "$p=Get-CimInstance Win32_Process | Where-Object { $_.Name -ieq 'Bionic.exe' }; "
+        "@($p | ForEach-Object { $_.ExecutablePath } | Where-Object { $_ }) | ConvertTo-Json -Compress"
+    )
+    try:
+        result = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                                text=True, capture_output=True, timeout=12, check=False)
+        if result.returncode:
+            return []
+        paths = json.loads(result.stdout or "[]")
+        if isinstance(paths, str):
+            paths = [paths]
+        return [Path(path) for path in paths if isinstance(path, str) and path]
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError, TypeError):
+        return []
+
+
+def _discover_bundled_lms(executable):
+    """Search only Bionic's own install tree, bounded by depth and directory count."""
+    install_root = executable.parent
+    candidates = [
+        install_root / "resources/app/.webpack/bin/lms.exe",
+        install_root / "resources/app/.webpack/main/lms.exe",
+        install_root / "resources/app.asar.unpacked/lms.exe",
+        install_root / "bin/lms.exe",
+    ]
+    max_depth = 7
+    visited = 0
+    for current, dirs, files in os.walk(install_root, onerror=lambda _error: None):
+        current_path = Path(current)
+        try:
+            depth = len(current_path.relative_to(install_root).parts)
+        except ValueError:
+            dirs[:] = []
+            continue
+        dirs[:] = [name for name in dirs if name.lower() not in {
+            "locales", "crashpad", "gpu_cache", "code cache", "cache", "logs"
+        }]
+        if depth >= max_depth:
+            dirs[:] = []
+        visited += 1
+        if visited > 6000:
+            break
+        if "lms.exe" in {name.casefold() for name in files}:
+            candidates.append(current_path / next(name for name in files if name.casefold() == "lms.exe"))
+    return candidates
+
+
 def _lms_candidates(home):
     candidates = []
     configured = os.environ.get("BIONIC_LMS_PATH")
     if configured:
         candidates.append(Path(configured).expanduser())
+
+    # Prefer the CLI shipped with the running Bionic installation over a global
+    # LM Studio CLI, which may not know about the Bionic process/session.
+    for executable in _running_bionic_paths():
+        candidates.extend(_discover_bundled_lms(executable))
+
     local = Path(os.environ.get("LOCALAPPDATA", home / "AppData/Local"))
     program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
-    for base in (local / "Programs/LM Studio", local / "Programs/Bionic",
-                 program_files / "LM Studio", program_files / "Bionic"):
-        for suffix in ("resources/app/.webpack/bin/lms.exe",
-                       "resources/app/.webpack/main/lms.exe", "bin/lms.exe"):
-            candidates.append(base / suffix)
+    for base in (local / "Programs/Bionic", local / "Programs/LM Studio",
+                 program_files / "Bionic", program_files / "LM Studio"):
+        candidates.extend(_discover_bundled_lms(base / "Bionic.exe") if (base / "Bionic.exe").is_file()
+                          else [base / suffix for suffix in (
+                              "resources/app/.webpack/bin/lms.exe",
+                              "resources/app/.webpack/main/lms.exe", "bin/lms.exe")])
     found = shutil.which("lms")
     if found:
         candidates.append(Path(found))
     candidates.extend((home / ".lmstudio/bin/lms.exe", home / ".cache/lm-studio/bin/lms.exe"))
+
     unique = []
     seen = set()
     for path in candidates:
@@ -96,21 +158,23 @@ def _inventory(lms):
 
 
 def lms_path(home):
-    """Select an installed CLI that can actually reach the running Bionic/LM Studio instance."""
+    """Find a CLI that returns the live inventory from this Bionic installation."""
+    global _ACTIVE_LMS
     candidates = _lms_candidates(home)
     if not candidates:
-        raise RuntimeError("lms.exe not found; set BIONIC_LMS_PATH to Bionic's bundled CLI")
+        raise RuntimeError("No lms.exe found. Keep Bionic open or set BIONIC_LMS_PATH to its bundled CLI.")
     errors = []
     for candidate in candidates:
         _rows, error = _inventory(candidate)
         if not error:
+            _ACTIVE_LMS = str(candidate)
             print(f"LMS CLI connected: {candidate}")
-            return str(candidate)
+            return _ACTIVE_LMS
         errors.append(f"{candidate}: {error}")
     raise RuntimeError(
-        "No discovered lms.exe can connect to the running Bionic/LM Studio service. "
-        "The tuner will not guess or kill model processes. Set BIONIC_LMS_PATH to the CLI "
-        "bundled with this Bionic installation. Tried: " + " | ".join(errors[:4])
+        "Found lms.exe candidate(s), but none can read the running Bionic inventory. "
+        "No model was unloaded. Keep Bionic open and set BIONIC_LMS_PATH to the exact "
+        "CLI that produced the working `lms ps --json` output. Tried: " + " | ".join(errors[:6])
     )
 
 
@@ -133,13 +197,14 @@ def _local_aliases():
 
 
 def _local_rows(rows):
-    """Match inventory entries to local cache identities; never unload unknown/remote rows."""
+    """Only match explicit deviceIdentifier=null rows to verified local cache identities."""
     aliases = _local_aliases()
     matched = []
     for row in rows:
-        if "deviceIdentifier" in row and row["deviceIdentifier"] is not None:
+        # Fail closed: entries without an explicit local-device marker are not targets.
+        if row.get("deviceIdentifier", "__unknown_device__") is not None:
             continue
-        identities = [row.get(key) for key in ("identifier", "modelKey", "key", "modelIdentifier", "path")]
+        identities = [row.get(key) for key in ("modelKey", "identifier", "key", "modelIdentifier", "path")]
         if any(isinstance(value, str) and value.strip().casefold() in aliases for value in identities):
             matched.append(row)
     return matched
@@ -154,19 +219,18 @@ def unload_local_models(lms, reason):
         print(f"UNLOAD ({reason}): no loaded instances matched verified local Bionic cache identities")
         return 0
 
-    keys = ("identifier", "modelKey", "key", "modelIdentifier")
     unloaded = set()
     for row in local:
-        model_key = next((row.get(key) for key in keys
+        model_key = next((row.get(key) for key in ("modelKey", "identifier", "key", "modelIdentifier")
                           if isinstance(row.get(key), str) and row[key].strip()), None)
         if not model_key:
             raise RuntimeError(
-                "A loaded row matches a local Bionic cache model but has no unload identifier; "
+                "A loaded row matches a local Bionic cache model but has no unload key; "
                 f"refusing to guess. Row keys: {sorted(row)}"
             )
         if model_key in unloaded:
             continue
-        result = tuner.run([lms, "unload", model_key], timeout=60)
+        result = tuner.run([str(lms), "unload", model_key], timeout=60)
         output = (result.stdout + result.stderr).strip()
         if result.returncode:
             raise RuntimeError(f"lms unload failed for verified local model {model_key!r}: {output[:300]}")
@@ -178,12 +242,11 @@ def unload_local_models(lms, reason):
         remaining_rows, error = _inventory(lms)
         if error:
             raise RuntimeError(f"Cannot verify unload after {reason}: {error}")
-        remaining = _local_rows(remaining_rows)
-        if not remaining:
+        if not _local_rows(remaining_rows):
             print(f"UNLOAD verified ({reason}): {len(unloaded)} local model(s) unloaded; remote/unknown instances untouched")
             return len(unloaded)
         time.sleep(1)
-    raise RuntimeError(f"Local model(s) remain loaded after forced unload during {reason}; refusing to continue")
+    raise RuntimeError(f"Local model(s) remain loaded after unload during {reason}; refusing to continue")
 
 
 def memory_status():
@@ -198,14 +261,13 @@ def estimate(lms, model, context, ratio):
 
 
 def loaded_local(lms):
-    """APPLY hook: force-unload verified local cache models before planning/writes."""
+    """APPLY hook: unload verified local cache models before planning/writes."""
     if _local_models:
         unload_local_models(lms, "APPLY preflight")
     return []
 
 
 def main():
-    global _ACTIVE_LMS
     tuner.lms_path = lms_path
     tuner.scan_cache = scan_cache
     tuner.safe_config_path = safe_config_path
