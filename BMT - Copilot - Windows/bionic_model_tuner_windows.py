@@ -27,35 +27,107 @@ def run(command, timeout=30):
     return subprocess.run(command, text=True, capture_output=True, timeout=timeout, check=False)
 
 
+def windows_install_roots():
+    """Find actual Bionic/LM Studio install directories from process and uninstall metadata."""
+    if os.name != "nt":
+        return []
+    script = r"""
+$ErrorActionPreference='SilentlyContinue'
+$p=@()
+$p += Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(Bionic|LM ?Studio)(\.exe)?$' } | ForEach-Object { $_.ExecutablePath }
+$k=@('HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*')
+$p += Get-ItemProperty $k | Where-Object { $_.DisplayName -match 'Bionic|LM Studio' } | ForEach-Object { if ($_.InstallLocation) {$_.InstallLocation} elseif ($_.DisplayIcon) {$_.DisplayIcon -replace ',\d+$',''} }
+@($p | Where-Object {$_} | Select-Object -Unique) | ConvertTo-Json -Compress
+"""
+    try:
+        result = run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], 15)
+        if result.returncode:
+            return []
+        values = json.loads(result.stdout or "[]")
+        if isinstance(values, str):
+            values = [values]
+        roots, seen = [], set()
+        for value in values:
+            if not isinstance(value, str) or not value.strip():
+                continue
+            path = Path(value.strip().strip('"')).expanduser()
+            if path.suffix.casefold() == ".exe":
+                path = path.parent
+            try:
+                path = path.resolve()
+                key = str(path).casefold()
+                if path.is_dir() and key not in seen:
+                    roots.append(path)
+                    seen.add(key)
+            except OSError:
+                continue
+        return roots
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError, TypeError):
+        return []
+
+
 def lms_paths(home):
-    """List likely CLI binaries in preference order; validate by actual estimate, not location."""
-    choices = []
-    configured = os.environ.get("BIONIC_LMS_PATH")
-    if configured:
-        path = Path(configured).expanduser()
-        if not path.is_file():
-            raise RuntimeError(f"BIONIC_LMS_PATH is not a file: {path}")
-        choices.append(path)
-    found = shutil.which("lms") or shutil.which("lms.exe")
-    if found:
-        choices.append(Path(found))
-    choices.extend((home / ".lmstudio/bin/lms.exe",
-                    home / ".cache/lm-studio/bin/lms.exe",
-                    Path(os.environ.get("LOCALAPPDATA", home / "AppData/Local")) / "Programs/LM Studio/lms.exe",
-                    Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "LM Studio/lms.exe"))
-    result, seen = [], set()
-    for path in choices:
+    """Prefer BIONIC_LMS_PATH; also discover lms.exe inside the real installed app.
+
+    The previous implementation only found the standalone ~/.lmstudio/bin/lms.exe.
+    That executable can run but fail to pair with a separate Bionic installation.
+    """
+    explicit = os.environ.get("BIONIC_LMS_PATH")
+    choices, seen = [], set()
+
+    def add(path):
         try:
+            path = Path(path).expanduser()
             if path.is_file():
                 resolved = path.resolve()
-                if str(resolved).casefold() not in seen:
-                    result.append(str(resolved))
-                    seen.add(str(resolved).casefold())
-        except OSError:
-            continue
-    if not result:
-        raise RuntimeError("lms.exe not found. Set BIONIC_LMS_PATH to the CLI executable used by Bionic.")
-    return result
+                key = str(resolved).casefold()
+                if key not in seen:
+                    choices.append(str(resolved))
+                    seen.add(key)
+        except (OSError, ValueError, TypeError):
+            pass
+
+    if explicit:
+        path = Path(explicit).expanduser()
+        if not path.is_file():
+            raise RuntimeError(f"BIONIC_LMS_PATH is not a file: {path}")
+        add(path)
+
+    # Current Bionic/LM Studio installation binaries first, then generic CLI candidates.
+    install_roots = windows_install_roots()
+    for root in install_roots:
+        for direct in (root / "lms.exe", root / "bin/lms.exe", root / "resources/lms.exe",
+                       root / "resources/app/bin/lms.exe"):
+            add(direct)
+        # Packaged Windows apps may place lms.exe under resources/app.asar.unpacked.
+        # Search only the identified app install, with depth and count limits.
+        visited = 0
+        for current, dirs, files in os.walk(root, onerror=lambda _error: None):
+            base = Path(current)
+            try:
+                depth = len(base.relative_to(root).parts)
+            except ValueError:
+                dirs[:] = []
+                continue
+            dirs[:] = [name for name in dirs if name.casefold() not in SKIP_DIRS]
+            if depth >= 7:
+                dirs[:] = []
+            visited += 1
+            if visited > 5000:
+                break
+            for name in files:
+                if name.casefold() == "lms.exe":
+                    add(base / name)
+
+    for path in (shutil.which("lms") or shutil.which("lms.exe"),
+                 home / ".lmstudio/bin/lms.exe", home / ".cache/lm-studio/bin/lms.exe",
+                 Path(os.environ.get("LOCALAPPDATA", home / "AppData/Local")) / "Programs/LM Studio/lms.exe",
+                 Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "LM Studio/lms.exe"):
+        if path:
+            add(path)
+    if not choices:
+        raise RuntimeError("lms.exe not found. Set BIONIC_LMS_PATH to the CLI executable installed with Bionic/LM Studio.")
+    return choices
 
 
 def fixed_volume_roots():
@@ -103,9 +175,7 @@ def scan_cache(root):
             continue
         if row.get("domain") != "llm" or row.get("format") != "gguf":
             continue
-        directory = row.get("concreteModelDirAbsolutePath")
-        identifier = row.get("defaultIdentifier")
-        context = row.get("contextLength")
+        directory, identifier, context = row.get("concreteModelDirAbsolutePath"), row.get("defaultIdentifier"), row.get("contextLength")
         if not isinstance(directory, str) or not valid_model_key(identifier) or type(context) is not int or context < MIN_CONTEXT:
             skipped.append("local GGUF row missing directory, valid identifier, or context")
             continue
@@ -122,8 +192,8 @@ def scan_cache(root):
             continue
         seen_config.add(config_key)
 
-        # Exclude generic `path`: some Bionic cache versions store a GGUF filepath there,
-        # which is not an lms model key and triggers misleading "Model not found" errors.
+        # `path` is intentionally excluded: some cache versions put a GGUF filepath there,
+        # but lms load expects a registered model key, not an arbitrary filesystem path.
         aliases = []
         for field in IDENTITY_FIELDS:
             value = row.get(field)
@@ -146,21 +216,20 @@ def model_roots(extra, root, models):
     for name in ("BIONIC_MODELS_DIR", "LMSTUDIO_MODELS_DIR"):
         if os.environ.get(name):
             candidates.append(Path(os.environ[name]).expanduser())
-    # Do not crawl the app installation. Only explicit roots, known user data roots,
-    # and directories directly verified by local Bionic cache rows are scanned.
+    # Do not crawl app bundles. Custom model locations must be explicit or verified by cache.
     candidates.extend((Path.home() / ".lmstudio/models", root / "models"))
     candidates.extend(Path(model["diskPath"]) for model in models)
-    found, seen = [], set()
+    roots, seen = [], set()
     for candidate in candidates:
         try:
             path = Path(candidate).expanduser().resolve(strict=True)
             key = str(path).casefold()
             if path.is_dir() and key not in seen and is_fixed_directory(path):
-                found.append(path)
+                roots.append(path)
                 seen.add(key)
         except (OSError, ValueError, TypeError):
             continue
-    return found
+    return roots
 
 
 def discover_gguf(extra, root, models):
@@ -262,14 +331,14 @@ def loaded_local(lms_candidates):
             if row["deviceIdentifier"] is None:
                 local.append(row)
         return local
-    raise RuntimeError("Cannot read lms ps inventory from any candidate CLI; refusing APPLY. " + " | ".join(errors))
+    raise RuntimeError("Cannot verify lms ps inventory from candidate CLIs; refusing APPLY. " + " | ".join(errors))
 
 
 def estimate(lms_candidates, model, context, ratio):
     aliases = list(dict.fromkeys(value for value in model["estimatorPaths"] if valid_model_key(value)))
     aliases.sort(key=lambda value: 0 if value.casefold() == model["selectedVariant"].casefold() else 1)
     accepted = {value.casefold() for value in model["acceptedModelNames"] if valid_model_key(value)}
-    errors, local_service_errors = [], []
+    errors, service_errors = [], []
     for lms in lms_candidates:
         for alias in aliases:
             result = run([lms, "load", "--estimate-only", "--local", alias, "-y",
@@ -278,16 +347,13 @@ def estimate(lms_candidates, model, context, ratio):
             if result.returncode:
                 detail = " ".join(output.split())[:220]
                 if re.search(r"no running LM Studio or Bionic app|failed to start or connect", output, re.I):
-                    local_service_errors.append(f"{lms}: {detail}")
-                    break  # This binary cannot reach its app service; try another installed CLI.
-                if re.search(r"model not found|no model found", output, re.I):
-                    errors.append(f"{lms} [{alias}]: {detail}")
-                    continue
+                    service_errors.append(f"{lms}: {detail}")
+                    break
                 errors.append(f"{lms} [{alias}]: {detail}")
                 continue
             identity = re.search(r"^Model:\s*(.+?)\s*$", output, re.I | re.M)
             if not identity or identity.group(1).strip().casefold() not in accepted:
-                errors.append(f"{lms} [{alias}]: estimator identity missing or did not match cache row")
+                errors.append(f"{lms} [{alias}]: estimator model identity missing or mismatched")
                 continue
             match = re.search(r"^Context Length:\s*([\d,]+)\s*$", output, re.I | re.M)
             if not match or int(match.group(1).replace(",", "")) != context:
@@ -304,10 +370,9 @@ def estimate(lms_candidates, model, context, ratio):
             if total <= 0 or gpu < 0 or gpu > total:
                 return None, "invalid memory estimate"
             return (total, gpu), None
-    if local_service_errors:
-        detail = " | ".join(local_service_errors)
-        return None, "LOCAL_SERVICE_UNAVAILABLE: every discovered lms CLI failed to connect to the running local app. Candidate binaries were tried individually; verify BIONIC_LMS_PATH points to the exact CLI paired with the running Bionic installation. " + detail
-    return None, "no verified local cache identifier resolved: " + (errors[-1] if errors else "no safe aliases")
+    if service_errors:
+        return None, "LOCAL_SERVICE_UNAVAILABLE: candidate CLI binaries could not connect to the running app. " + " | ".join(service_errors)
+    return None, "no registered local model key matched the cache row: " + (errors[-1] if errors else "no safe aliases")
 
 
 def safe_config(config_root, model_path):
@@ -379,7 +444,6 @@ def main():
         raise RuntimeError("APPLY requires --confirm APPLY")
     if not 0 <= args.gpu_ratio <= 1:
         parser.error("--gpu-ratio must be 0..1")
-
     home = Path.home()
     root = Path(args.bionic_root or os.environ.get("BIONIC_LMSTUDIO_HOME") or home / ".lmstudio").expanduser()
     if not root.is_absolute() or not root.is_dir():
@@ -389,7 +453,6 @@ def main():
     discovered, discovery_skipped, roots = discover_gguf(args.scan_root, root, models)
     model_dirs = [Path(model["diskPath"]).resolve() for model in models]
     unmatched = [path for path in discovered if not any(Path(path).resolve().is_relative_to(directory) for directory in model_dirs)]
-
     physical, available = memory_status()
     gpu = nvidia_budget()
     cpu, gpus = hardware()
@@ -408,11 +471,10 @@ def main():
               "ramReserveGiB": RAM_RESERVE_GIB, "theoreticalHostRamBudgetGiB": round(theoretical_host, 2),
               "liveSafeHostRamBudgetGiB": round(live_host, 2), "modelBudgetGiB": round(host_budget + (vram or 0), 2),
               "dedicatedVramBudgetGiB": round(vram, 2) if vram is not None else None, "integratedGpu": integrated,
-              "fixedLocalDrives": fixed_volume_roots(), "modelSearchRoots": roots,
-              "lmsCandidates": lms_candidates, "localCachedModelCount": len(models),
-              "discoveredGgufFiles": len(discovered), "discoveredButNotMatchedToBionicLocalCache": len(unmatched),
-              "unmatchedGgufExamples": unmatched[:50], "skippedRows": skipped + discovery_skipped,
-              "inventoryScope": "host-only; explicit deviceIdentifier=null cache rows",
+              "fixedLocalDrives": fixed_volume_roots(), "modelSearchRoots": roots, "lmsCandidates": lms_candidates,
+              "localCachedModelCount": len(models), "discoveredGgufFiles": len(discovered),
+              "discoveredButNotMatchedToBionicLocalCache": len(unmatched), "unmatchedGgufExamples": unmatched[:50],
+              "skippedRows": skipped + discovery_skipped, "inventoryScope": "host-only; explicit deviceIdentifier=null cache rows",
               "mode": "apply" if args.apply else "read-only scan"}
     print(json.dumps(report, indent=2, ensure_ascii=False))
     if unmatched:
