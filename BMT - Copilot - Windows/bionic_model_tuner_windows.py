@@ -96,8 +96,7 @@ def scan_cache(root):
             skipped.append("unsafe local GGUF identifier")
             continue
 
-        # Bionic cache schema varies by version. Keep local-only aliases as CLI
-        # estimator candidates rather than assuming defaultIdentifier is accepted by lms.
+        # Candidate aliases come only from this verified local Bionic cache row.
         aliases = []
         for key in ("path", "indexedModelIdentifier", "originalIndexedModelIdentifier",
                     "cacheIndexedModelIdentifier", "cacheOriginalIndexedModelIdentifier",
@@ -225,28 +224,34 @@ def loaded_local(lms):
 
 
 def estimate(lms, model, context, ratio):
-    """Try only exact aliases from this explicitly local Bionic cache row."""
+    """Probe local aliases without CLI --exact, then verify the reported target identity."""
     candidates = model.get("estimatorPaths") or [model["path"]]
-    accepted = set(model.get("acceptedModelNames") or candidates)
+    accepted = {value.casefold() for value in (model.get("acceptedModelNames") or candidates)
+                if isinstance(value, str)}
     errors = []
     for candidate in candidates:
         if not isinstance(candidate, str) or not candidate or ":" in candidate:
             continue
-        result = run([lms, "load", "--estimate-only", "--exact", "--local", candidate, "-y",
+        # Deliberately omit --exact: Bionic/LM Studio can resolve indexed aliases
+        # differently. --local limits lookup to this host, while the returned
+        # Model identity is checked against this exact local cache row below.
+        result = run([lms, "load", "--estimate-only", "--local", candidate, "-y",
                       "--context-length", str(context), "--gpu", str(ratio)], timeout=25)
         output = result.stdout + result.stderr
         if result.returncode:
             detail = " ".join(output.split())[:220]
-            errors.append(detail)
-            if re.search(r"model not found|no model found", output, re.I):
+            errors.append(f"{candidate}: {detail}")
+            if re.search(r"model not found|no model found|could not find|unable to find", output, re.I):
                 continue
             return None, "estimate-only failed for local cache alias " + candidate + ": " + detail
         match = re.search(r"^Model:\s*(.+?)\s*$", output, re.I | re.M)
         if not match:
-            return None, "estimator omitted model identity; exact target cannot be verified"
+            errors.append(f"{candidate}: estimator omitted model identity")
+            continue
         reported_model = match.group(1).strip()
-        if reported_model not in accepted:
-            return None, f"estimator target mismatch: tried {candidate!r}, CLI reported {reported_model!r}"
+        if reported_model.casefold() not in accepted:
+            errors.append(f"{candidate}: CLI resolved to unexpected model {reported_model!r}; candidate rejected")
+            continue
         context_match = re.search(r"^Context Length:\s*([\d,]+)\s*$", output, re.I | re.M)
         if not context_match or int(context_match.group(1).replace(",", "")) != context:
             return None, "estimator context did not match request"
@@ -264,7 +269,7 @@ def estimate(lms, model, context, ratio):
             return None, "invalid memory estimate"
         return (total, gpu), None
     detail = errors[-1] if errors else "no safe local cache aliases available"
-    return None, "no exact local model alias matched; last CLI response: " + detail
+    return None, "no verified local alias matched; " + detail
 
 
 def memory_budgets(profile, physical, available, gpu, gpu_names):
@@ -286,7 +291,6 @@ def memory_budgets(profile, physical, available, gpu, gpu_names):
 def fits_budget(memory, host_budget, vram_budget, integrated):
     total, gpu_est = memory
     if integrated:
-        # Integrated graphics share RAM; GPU allocation is already within total.
         return total <= host_budget
     if vram_budget is not None:
         return gpu_est <= vram_budget and total - gpu_est <= host_budget
@@ -381,8 +385,6 @@ def main():
         if not integrated and gpu is None:
             raise RuntimeError("GPU type/VRAM is unverified; refusing APPLY")
 
-    # SCAN reports/plans to hardware capacity (RAM minus 5 GiB). APPLY uses
-    # live headroom and the same independently verified VRAM constraint.
     active_host_budget = live_host if args.apply else theoretical_host
     report_budget = active_host_budget + (vram_budget or 0.0)
     report = {"computer": os.environ.get("COMPUTERNAME", "unknown"), "os": "Windows",
