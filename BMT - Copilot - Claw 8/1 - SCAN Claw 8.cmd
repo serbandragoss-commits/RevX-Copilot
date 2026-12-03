@@ -4,7 +4,7 @@ set "SCRIPT_DIR=%~dp0"
 set "REPORT=%SCRIPT_DIR%Bionic_Claw8_Last_Scan.txt"
 where py >nul 2>nul
 if errorlevel 1 (set "PYTHON=python") else (set "PYTHON=py -3")
-%PYTHON% "%SCRIPT_DIR%bionic_model_tuner_windows.py" --profile claw8 %* > "%REPORT%" 2>&1
+%PYTHON% "%SCRIPT_DIR%..\BMT - Copilot - Windows\bionic_model_tuner_windows_localfix.py" --profile claw8 %* > "%REPORT%" 2>&1
 set "RESULT=%ERRORLEVEL%"
 type "%REPORT%"
 if not "%RESULT%"=="0" echo Scan failed with exit code %RESULT%.
