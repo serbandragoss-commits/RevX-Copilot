@@ -116,11 +116,13 @@ def _model_search_roots(existing):
     result, seen = [], set()
     for path in [*existing, *candidates]:
         try:
-            resolved = path.resolve(strict=True)
+            # Cache paths arrive as strings; normalize every candidate before
+            # using pathlib methods so cache-backed discovery works as well.
+            resolved = Path(path).expanduser().resolve(strict=True)
             if resolved.is_dir() and str(resolved).casefold() not in seen:
                 seen.add(str(resolved).casefold())
                 result.append(resolved)
-        except (OSError, ValueError):
+        except (OSError, ValueError, TypeError):
             continue
     return result
 
