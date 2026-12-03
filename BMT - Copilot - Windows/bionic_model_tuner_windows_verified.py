@@ -2,7 +2,9 @@
 """Windows tuner wrapper: report config targets and unload locals only on APPLY."""
 import importlib.util
 import json
+import os
 import re
+import subprocess
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -16,6 +18,7 @@ SPEC.loader.exec_module(tuner)
 _original_safe_config_path = tuner.safe_config_path
 _original_atomic_write = tuner.atomic_write
 _original_loaded_local = tuner.loaded_local
+_original_discover_gguf = tuner.discover_gguf
 
 
 def _managed_values(data):
@@ -50,13 +53,85 @@ def atomic_write(target, data):
     return backup
 
 
-def estimate(lms, model, context, ratio):
-    """Estimate against cache-backed local keys directly; do not start a daemon.
+def _running_bionic_install_dirs():
+    """Find the actual running Bionic install location instead of assuming C:."""
+    if os.name != "nt":
+        return []
+    script = (
+        "$ErrorActionPreference='SilentlyContinue'; "
+        "$p=Get-CimInstance Win32_Process | Where-Object { $_.Name -ieq 'Bionic.exe' }; "
+        "@($p | ForEach-Object { $_.ExecutablePath } | Where-Object { $_ }) | ConvertTo-Json -Compress"
+    )
+    try:
+        result = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                               text=True, capture_output=True, timeout=12, check=False)
+        if result.returncode:
+            return []
+        paths = json.loads(result.stdout or "[]")
+        if isinstance(paths, str):
+            paths = [paths]
+        return [Path(value).resolve().parent for value in paths
+                if isinstance(value, str) and value]
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError, TypeError):
+        return []
 
-    `lms ps` and estimate-only can use different Bionic code paths. A failed
-    preflight `ps`/daemon startup must not prevent the estimate command itself
-    from trying the live Bionic service.
-    """
+
+def _model_search_roots(existing):
+    """Discover likely model stores from env, user data, and the running app tree."""
+    home = Path.home()
+    candidates = [Path(value).expanduser() for value in (
+        os.environ.get("BIONIC_MODELS_DIR", ""),
+        os.environ.get("LMSTUDIO_MODELS_DIR", ""),
+    ) if value]
+    data_roots = [Path(os.environ.get("BIONIC_LMSTUDIO_HOME", home / ".lmstudio")).expanduser()]
+    configured_home = os.environ.get("LMSTUDIO_HOME")
+    if configured_home:
+        data_roots.append(Path(configured_home).expanduser())
+    candidates.extend(root / "models" for root in data_roots)
+    candidates.append(home / ".cache/lm-studio/models")
+
+    # The Bionic app can be installed on any fixed drive. Check conventional
+    # model-store locations beside it, then discover nested dirs named models
+    # within its own bounded install tree.
+    for install_dir in _running_bionic_install_dirs():
+        candidates.extend((install_dir / "models", install_dir / "resources/models"))
+        visited = 0
+        for current, dirs, _files in os.walk(install_dir, onerror=lambda _error: None):
+            current_path = Path(current)
+            try:
+                depth = len(current_path.relative_to(install_dir).parts)
+            except ValueError:
+                dirs[:] = []
+                continue
+            dirs[:] = [name for name in dirs if name.lower() not in {
+                "locales", "crashpad", "gpu_cache", "code cache", "cache", "logs"
+            }]
+            if depth >= 6:
+                dirs[:] = []
+            visited += 1
+            if visited > 5000:
+                break
+            candidates.extend(current_path / name for name in dirs if name.casefold() == "models")
+
+    result, seen = [], set()
+    for path in [*existing, *candidates]:
+        try:
+            resolved = path.resolve(strict=True)
+            if resolved.is_dir() and str(resolved).casefold() not in seen:
+                seen.add(str(resolved).casefold())
+                result.append(resolved)
+        except (OSError, ValueError):
+            continue
+    return result
+
+
+def discover_gguf(roots):
+    """Scan cache paths plus discovered app/model roots; unmatched files stay report-only."""
+    return _original_discover_gguf(_model_search_roots(roots))
+
+
+def estimate(lms, model, context, ratio):
+    """Try cache-backed local keys directly; no daemon startup or --exact flag."""
     candidates = model.get("estimatorPaths") or [model["path"]]
     selected = [model.get("selectedVariant"), model.get("path")]
     selected_folded = {value.casefold() for value in selected if isinstance(value, str)}
@@ -68,7 +143,6 @@ def estimate(lms, model, context, ratio):
         0 if value.casefold() in selected_folded else
         1 if not value.lower().endswith(".gguf") else 2
     ))
-
     accepted = {value.casefold() for value in
                 (model.get("acceptedModelNames") or candidates)
                 if isinstance(value, str)}
@@ -98,7 +172,6 @@ def estimate(lms, model, context, ratio):
         if reported.casefold() not in accepted:
             errors.append(f"{candidate}: resolved to unexpected model {reported!r}")
             continue
-
         context_match = re.search(r"^Context Length:\s*([\d,]+)\s*$", output, re.I | re.M)
         if not context_match or int(context_match.group(1).replace(",", "")) != context:
             return None, "estimator context did not match request"
@@ -157,6 +230,7 @@ tuner.safe_config_path = safe_config_path
 tuner.atomic_write = atomic_write
 tuner.loaded_local = loaded_local
 tuner.estimate = estimate
+tuner.discover_gguf = discover_gguf
 
 if __name__ == "__main__":
     try:
