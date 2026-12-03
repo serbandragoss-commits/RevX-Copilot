@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Windows tuner wrapper: report config targets, ensure lms is available, unload locals before scan/apply."""
+"""Windows tuner wrapper: report config targets and unload only exact local cache models."""
 import importlib.util
 import json
+import os
+import shutil
 import time
 from pathlib import Path
 
@@ -15,10 +17,10 @@ SPEC.loader.exec_module(tuner)
 
 _original_safe_config_path = tuner.safe_config_path
 _original_atomic_write = tuner.atomic_write
-_original_loaded_local = tuner.loaded_local
-_original_estimate = tuner.estimate
+_original_scan_cache = tuner.scan_cache
 _original_memory_status = tuner.memory_status
-_service_ready = set()
+_original_estimate = tuner.estimate
+_local_models = []
 _ACTIVE_LMS = None
 
 
@@ -47,114 +49,172 @@ def atomic_write(target, data):
     backup = _original_atomic_write(target, data)
     verified = json.loads(target.read_text(encoding="utf-8"))
     values = _managed_values(verified)
-    expected = _managed_values(data)
-    if values != expected:
+    if values != _managed_values(data):
         raise RuntimeError(f"Written config values did not verify at {target}")
     print(f"APPLY verified_path={target} values={json.dumps(values, ensure_ascii=False)}")
     return backup
 
 
-def ensure_lms_service(lms):
-    """Keep Bionic/LM Studio open; start the lms daemon only if CLI cannot reach it."""
-    if lms in _service_ready:
-        return
+def _lms_candidates(home):
+    candidates = []
+    configured = os.environ.get("BIONIC_LMS_PATH")
+    if configured:
+        candidates.append(Path(configured).expanduser())
+    local = Path(os.environ.get("LOCALAPPDATA", home / "AppData/Local"))
+    program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+    for base in (local / "Programs/LM Studio", local / "Programs/Bionic",
+                 program_files / "LM Studio", program_files / "Bionic"):
+        for suffix in ("resources/app/.webpack/bin/lms.exe",
+                       "resources/app/.webpack/main/lms.exe", "bin/lms.exe"):
+            candidates.append(base / suffix)
+    found = shutil.which("lms")
+    if found:
+        candidates.append(Path(found))
+    candidates.extend((home / ".lmstudio/bin/lms.exe", home / ".cache/lm-studio/bin/lms.exe"))
+    unique = []
+    seen = set()
+    for path in candidates:
+        key = str(path).casefold()
+        if key not in seen and path.is_file():
+            seen.add(key)
+            unique.append(path)
+    return unique
 
-    def ps_inventory():
-        result = tuner.run([lms, "ps", "--json"], timeout=15)
-        if result.returncode:
-            return None, " ".join((result.stderr or result.stdout).split())[:240]
-        try:
-            rows = json.loads(result.stdout)
-        except json.JSONDecodeError:
-            return None, "lms ps --json returned invalid JSON"
-        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-            return None, "lms ps --json returned an unrecognized inventory"
-        return rows, None
 
-    _rows, error = ps_inventory()
-    if error:
-        start = tuner.run([lms, "daemon", "up"], timeout=20)
-        start_detail = " ".join((start.stderr or start.stdout).split())[:240]
-        deadline = time.monotonic() + 25
-        while time.monotonic() < deadline:
-            time.sleep(1)
-            _rows, error = ps_inventory()
-            if not error:
-                _service_ready.add(lms)
-                print("LMS SERVICE ready after daemon startup; Bionic UI was not closed")
-                return
-        raise RuntimeError(
-            "Cannot reach the local LM Studio/Bionic service. Attempted 'lms daemon up' and "
-            f"waited 25 seconds; daemon exit={start.returncode}, detail="
-            f"{start_detail or error or 'no diagnostic output'}. Start/open Bionic manually and retry."
-        )
+def _inventory(lms):
+    result = tuner.run([str(lms), "ps", "--json"], timeout=15)
+    if result.returncode:
+        detail = " ".join((result.stderr or result.stdout).split())[:280]
+        return None, detail or f"lms ps exited {result.returncode}"
+    try:
+        rows = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return None, "lms ps --json returned invalid JSON"
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        return None, "lms ps --json returned an unrecognized inventory schema"
+    return rows, None
 
-    _service_ready.add(lms)
+
+def lms_path(home):
+    """Select an installed CLI that can actually reach the running Bionic/LM Studio instance."""
+    candidates = _lms_candidates(home)
+    if not candidates:
+        raise RuntimeError("lms.exe not found; set BIONIC_LMS_PATH to Bionic's bundled CLI")
+    errors = []
+    for candidate in candidates:
+        _rows, error = _inventory(candidate)
+        if not error:
+            print(f"LMS CLI connected: {candidate}")
+            return str(candidate)
+        errors.append(f"{candidate}: {error}")
+    raise RuntimeError(
+        "No discovered lms.exe can connect to the running Bionic/LM Studio service. "
+        "The tuner will not guess or kill model processes. Set BIONIC_LMS_PATH to the CLI "
+        "bundled with this Bionic installation. Tried: " + " | ".join(errors[:4])
+    )
+
+
+def scan_cache(root):
+    global _local_models
+    _local_models, skipped = _original_scan_cache(root)
+    return _local_models, skipped
+
+
+def _local_aliases():
+    aliases = set()
+    for model in _local_models:
+        for value in (model.get("acceptedModelNames") or []) + (model.get("estimatorPaths") or []):
+            if isinstance(value, str) and value.strip():
+                aliases.add(value.strip().casefold())
+        for value in (model.get("variantKey"), model.get("path")):
+            if isinstance(value, str) and value.strip():
+                aliases.add(value.strip().casefold())
+    return aliases
+
+
+def _local_rows(rows):
+    """Match inventory entries to local cache identities; never unload unknown/remote rows."""
+    aliases = _local_aliases()
+    matched = []
+    for row in rows:
+        if "deviceIdentifier" in row and row["deviceIdentifier"] is not None:
+            continue
+        identities = [row.get(key) for key in ("identifier", "modelKey", "key", "modelIdentifier", "path")]
+        if any(isinstance(value, str) and value.strip().casefold() in aliases for value in identities):
+            matched.append(row)
+    return matched
 
 
 def unload_local_models(lms, reason):
-    """Unload only local instances by a verified CLI key, then confirm none remain."""
-    ensure_lms_service(lms)
-    rows = _original_loaded_local(lms)
-    if not rows:
-        print(f"UNLOAD ({reason}): no local model instances loaded")
+    rows, error = _inventory(lms)
+    if error:
+        raise RuntimeError(f"Cannot inspect loaded models before {reason}: {error}")
+    local = _local_rows(rows)
+    if not local:
+        print(f"UNLOAD ({reason}): no loaded instances matched verified local Bionic cache identities")
         return 0
 
     keys = ("identifier", "modelKey", "key", "modelIdentifier")
     unloaded = set()
-    for row in rows:
+    for row in local:
         model_key = next((row.get(key) for key in keys
                           if isinstance(row.get(key), str) and row[key].strip()), None)
         if not model_key:
             raise RuntimeError(
-                "A local model is loaded, but lms ps --json exposes no recognized unload key "
-                f"({', '.join(keys)}); refusing to unload by guess. Row keys: {sorted(row)}"
+                "A loaded row matches a local Bionic cache model but has no unload identifier; "
+                f"refusing to guess. Row keys: {sorted(row)}"
             )
         if model_key in unloaded:
             continue
-        result = tuner.run([lms, "unload", model_key], timeout=45)
+        result = tuner.run([lms, "unload", model_key], timeout=60)
         output = (result.stdout + result.stderr).strip()
         if result.returncode:
-            raise RuntimeError(f"Could not unload local model {model_key!r}: {output[:300]}")
+            raise RuntimeError(f"lms unload failed for verified local model {model_key!r}: {output[:300]}")
         print(f"UNLOAD ({reason}) local_model={model_key!r}: {(' '.join(output.split())[:220] or 'command succeeded')}")
         unloaded.add(model_key)
 
-    remaining = _original_loaded_local(lms)
-    if remaining:
-        raise RuntimeError(f"Local models remain loaded after unload attempt ({len(remaining)}); refusing to continue")
-    print(f"UNLOAD verified ({reason}): unloaded {len(unloaded)} local model instance(s); remote instances were not targeted")
-    return len(unloaded)
-
-
-def loaded_local(lms):
-    """APPLY hook: force-unload local models before reading live budgets/writing configs."""
-    unload_local_models(lms, "APPLY preflight")
-    return []
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        remaining_rows, error = _inventory(lms)
+        if error:
+            raise RuntimeError(f"Cannot verify unload after {reason}: {error}")
+        remaining = _local_rows(remaining_rows)
+        if not remaining:
+            print(f"UNLOAD verified ({reason}): {len(unloaded)} local model(s) unloaded; remote/unknown instances untouched")
+            return len(unloaded)
+        time.sleep(1)
+    raise RuntimeError(f"Local model(s) remain loaded after forced unload during {reason}; refusing to continue")
 
 
 def memory_status():
-    """SCAN hook: free local model memory before collecting RAM for estimates."""
-    if _ACTIVE_LMS:
+    """Unload local cached models before measuring SCAN memory headroom."""
+    if _ACTIVE_LMS and _local_models:
         unload_local_models(_ACTIVE_LMS, "SCAN preflight")
     return _original_memory_status()
 
 
 def estimate(lms, model, context, ratio):
-    ensure_lms_service(lms)
     return _original_estimate(lms, model, context, ratio)
+
+
+def loaded_local(lms):
+    """APPLY hook: force-unload verified local cache models before planning/writes."""
+    if _local_models:
+        unload_local_models(lms, "APPLY preflight")
+    return []
 
 
 def main():
     global _ACTIVE_LMS
-    _ACTIVE_LMS = tuner.lms_path(Path.home())
+    tuner.lms_path = lms_path
+    tuner.scan_cache = scan_cache
+    tuner.safe_config_path = safe_config_path
+    tuner.atomic_write = atomic_write
+    tuner.memory_status = memory_status
+    tuner.estimate = estimate
+    tuner.loaded_local = loaded_local
     tuner.main()
 
-
-tuner.safe_config_path = safe_config_path
-tuner.atomic_write = atomic_write
-tuner.loaded_local = loaded_local
-tuner.memory_status = memory_status
-tuner.estimate = estimate
 
 if __name__ == "__main__":
     try:
